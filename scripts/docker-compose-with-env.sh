@@ -522,7 +522,100 @@ process.exit(selectedBase === "docker-compose.yml" && !overrides.some(name => fs
   if [ "${#COMPOSE_SUBCOMMAND_ARGS[@]}" -gt 0 ]; then COMPOSE_FINAL_ARGS+=("${COMPOSE_SUBCOMMAND_ARGS[@]}"); fi
 }
 
-add_optional_nvidia_renderer() {
+probe_host_browser_renderer() {
+  local repo_root="$1" profile="$2"
+  local host_address host_authority host_port host_generation image probe_name
+  image=codeinfo2-server
+  if [ "${profile}" = "local" ]; then image=codeinfo2-server-local; fi
+
+  # Read dotenv as data; the probe keeps the token out of its argv and environment.
+  if ! host_address="$(node -e '
+const fs = require("node:fs");
+const net = require("node:net");
+const { parseEnv } = require("node:util");
+let values = {};
+try { values = parseEnv(fs.readFileSync(process.argv[1], "utf8")); }
+catch (error) { if (error.code !== "ENOENT") process.exit(1); }
+const address = (process.env.CODEINFO_HOST_BROWSER_ADDRESS || values.CODEINFO_HOST_BROWSER_ADDRESS || "127.0.0.1").trim();
+const validName = address.length <= 253 && address.split(".").every((label) => /^(?=.{1,63}$)[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/u.test(label));
+if (net.isIP(address) || validName) process.stdout.write(address);
+else process.exit(1);
+' "${repo_root}/.env.local")"; then
+    printf '%s\n' 'Warning: invalid CODEINFO_HOST_BROWSER_ADDRESS; using CPU. Start the host-browser broker and set it to a hostname or IP without a scheme or path.' >&2
+    return 0
+  fi
+  host_authority="$(node -e 'const net = require("node:net"); const host = process.argv[1]; process.stdout.write(net.isIP(host) === 6 ? `[${host}]` : host);' "${host_address}")"
+  if [ ! -f "${repo_root}/.codeinfo-host-browser.json" ] || [ ! -r "${repo_root}/.codeinfo-host-browser.json" ]; then
+    printf '%s\n' 'Warning: host-browser state is unavailable; using CPU. Start the host-browser broker so it writes .codeinfo-host-browser.json.' >&2
+    return 0
+  fi
+
+  probe_name="codeinfo2-host-browser-probe-$$-${RANDOM}"
+  if ! host_port="$(node -e '
+const { spawnSync } = require("node:child_process");
+const [docker, name, image, statePath, address] = process.argv.slice(1);
+const script = `
+import { readFile } from "node:fs/promises";
+import { isIP } from "node:net";
+try {
+  const state = JSON.parse(await readFile("/run/codeinfo/host-browser.json", "utf8"));
+  if (state.version !== 1 || !Number.isInteger(state.port) || state.port < 1 || state.port > 65535 || typeof state.token !== "string" || !/^[a-f0-9]{64}$/.test(state.token)) process.exit(2);
+  const host = ${JSON.stringify(address)};
+  const authority = isIP(host) === 6 ? "[" + host + "]" : host;
+  const response = await fetch("http://" + authority + ":" + state.port + "/health", { headers: { authorization: "Bearer " + state.token }, redirect: "error", signal: AbortSignal.timeout(2500) });
+  if (response.status !== 200 || Number(response.headers.get("content-length") || 0) > 1024) process.exit(3);
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > 1024) { await reader.cancel(); process.exit(3); }
+    chunks.push(value);
+  }
+  const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  if (body.version !== 1) process.exit(4);
+  process.stdout.write(String(state.port));
+} catch { process.exit(5); }
+`;
+const args = ["run", "--rm", "--name", name, "--pull", "never", "--network", "host", "--mount", `type=bind,src=${statePath},dst=/run/codeinfo/host-browser.json,readonly`, "--entrypoint", "node", image, "--input-type=module", "-e", script];
+const result = spawnSync(docker, args, { encoding: "utf8", timeout: 5000, maxBuffer: 1024, stdio: ["ignore", "pipe", "ignore"] });
+const port = (result.stdout || "").trim();
+const numericPort = /^[0-9]{1,5}$/.test(port) ? Number(port) : 0;
+if (result.status !== 0 || numericPort < 1 || numericPort > 65535) {
+  spawnSync(docker, ["rm", "-f", name], { timeout: 3000, stdio: "ignore" });
+  process.exit(1);
+}
+process.stdout.write(port);
+' "${DOCKER_BIN}" "${probe_name}" "${image}" "${repo_root}/.codeinfo-host-browser.json" "${host_address}")"; then
+    printf '%s\n' 'Warning: authenticated host-browser health check failed or the server image is unavailable; using CPU. Start the host-browser broker and retry.' >&2
+    return 0
+  fi
+
+  # Rotate the resolved Compose spec when the broker writes a fresh token file.
+  if ! host_generation="$(node -e '
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const state = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+if (state.version !== 1 || typeof state.token !== "string" || !/^[a-f0-9]{64}$/.test(state.token)) process.exit(1);
+process.stdout.write(crypto.createHash("sha256").update(state.token).digest("hex").slice(0, 16));
+' "${repo_root}/.codeinfo-host-browser.json")"; then
+    printf '%s\n' 'Warning: host-browser state changed during startup; using CPU. Start the host-browser broker and retry.' >&2
+    return 0
+  fi
+  export CODEINFO_HOST_BROWSER_URL="http://${host_authority}:${host_port}"
+  export CODEINFO_HOST_BROWSER_SCOPE="${profile}"
+  export CODEINFO_HOST_BROWSER_GENERATION="${host_generation}"
+  if [ "${COMPOSE_FILE_EXPLICIT}" -eq 0 ]; then COMPOSE_OPTIONS+=(-f "${COMPOSE_FILES[0]}"); fi
+  local override="${repo_root}/docker-compose.host-browser.yml"
+  COMPOSE_OPTIONS+=(-f "${override}")
+  COMPOSE_FILES+=("${override}")
+  COMPOSE_FINAL_ARGS=("${COMPOSE_OPTIONS[@]}" "${COMPOSE_SUBCOMMAND}")
+  if [ "${#COMPOSE_SUBCOMMAND_ARGS[@]}" -gt 0 ]; then COMPOSE_FINAL_ARGS+=("${COMPOSE_SUBCOMMAND_ARGS[@]}"); fi
+}
+
+add_optional_browser_renderer() {
   # Only startup of the checked-in main/local stacks selects a renderer.
   [ "${COMPOSE_SUBCOMMAND}" = "up" ] || return 0
   case "$(basename "${COMPOSE_FILES[0]}")" in
@@ -533,7 +626,7 @@ add_optional_nvidia_renderer() {
     main | local) ;;
     *) return 0 ;;
   esac
-  local repo_root renderer image probe_name
+  local repo_root renderer image probe_name profile
   repo_root="$(repo_root_for_compose_wrapper)"
   if ! renderer="$(node -e '
 const fs = require("node:fs");
@@ -549,6 +642,11 @@ try {
   fi
   case "${renderer}" in
     "" | cpu) return 0 ;;
+    host_browser)
+      profile="$(compose_profile_for_files)"
+      probe_host_browser_renderer "${repo_root}" "${profile}"
+      return 0
+      ;;
     nvidia_wsl | nvidia_ubuntu) ;;
     *) printf '%s\n' 'Warning: unknown browser renderer selection; using CPU.' >&2; return 0 ;;
   esac
@@ -1098,7 +1196,7 @@ fi
 
 add_optional_codex_sqlite_volume
 add_optional_local_share_if_available
-add_optional_nvidia_renderer
+add_optional_browser_renderer
 run_compose_preflight_if_needed
 
 exec "${DOCKER_BIN}" compose "${COMPOSE_FINAL_ARGS[@]}"

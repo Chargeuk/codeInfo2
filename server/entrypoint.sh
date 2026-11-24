@@ -133,7 +133,10 @@ run_copilot_seed_import() {
   printf 'story.0000056.task04.copilot_seed_import %s\n' "$seed_result_json"
 }
 
-if [ "${CODEINFO_BROWSER_RENDERER:-cpu}" = "nvidia_wsl" ] && [ -z "${CHROME_BIN:-}" ] || [ -x "${CHROME_BIN:-}" ]; then
+if [ "${CODEINFO_BROWSER_RENDERER:-cpu}" = "host_browser" ]; then
+  CHROME_REMOTE_DEBUG_PORT="$CHROME_REMOTE_DEBUG_PORT" \
+    node /app/browser/host-browser-relay.mjs >/tmp/chrome-devtools.log 2>&1 &
+elif [ "${CODEINFO_BROWSER_RENDERER:-cpu}" = "nvidia_wsl" ] && [ -z "${CHROME_BIN:-}" ] || [ -x "${CHROME_BIN:-}" ]; then
   CHROME_BIN="${CHROME_BIN:-}" \
     CHROME_REMOTE_DEBUG_PORT="$CHROME_REMOTE_DEBUG_PORT" \
     CHROME_REMOTE_DEBUG_ADDRESS="$CHROME_REMOTE_DEBUG_ADDRESS" \

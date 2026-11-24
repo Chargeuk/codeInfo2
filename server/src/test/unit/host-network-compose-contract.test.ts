@@ -96,13 +96,48 @@ test('root compose inventory for Task 11 remains scoped to the checked-in files'
     .sort();
 
   assert.deepEqual(rootComposeFiles, [
+    'docker-compose.codex-sqlite-seed.yml',
+    'docker-compose.codex-sqlite-state-seed.yml',
+    'docker-compose.codex-sqlite.yml',
     'docker-compose.e2e.yml',
+    'docker-compose.host-browser.yml',
     'docker-compose.local.yml',
     'docker-compose.nvidia-ubuntu.yml',
     'docker-compose.nvidia-wsl.yml',
     'docker-compose.optional-share.yml',
     'docker-compose.yml',
   ]);
+});
+
+test('host-browser overlay is opt-in, read-only, and keeps Playwright MCP on the local relay', () => {
+  const overlay = readRepoFile('docker-compose.host-browser.yml');
+  const entrypoint = readRepoFile('server/entrypoint.sh');
+
+  assert.match(overlay, /CODEINFO_BROWSER_RENDERER: host_browser/u);
+  assert.match(
+    overlay,
+    /CODEINFO_HOST_BROWSER_URL: \$\{CODEINFO_HOST_BROWSER_URL\}/u,
+  );
+  assert.match(
+    overlay,
+    /CODEINFO_HOST_BROWSER_SCOPE: \$\{CODEINFO_HOST_BROWSER_SCOPE\}/u,
+  );
+  assert.match(
+    overlay,
+    /CODEINFO_HOST_BROWSER_GENERATION: \$\{CODEINFO_HOST_BROWSER_GENERATION\}/u,
+  );
+  assert.match(overlay, /source: \.\/\.codeinfo-host-browser\.json/u);
+  assert.match(overlay, /target: \/run\/codeinfo\/host-browser\.json/u);
+  assert.match(overlay, /read_only: true/u);
+  assert.match(overlay, /create_host_path: false/u);
+  assert.match(
+    overlay,
+    /PLAYWRIGHT_MCP_CDP_ENDPOINT: http:\/\/127\.0\.0\.1:9222\/playwright/u,
+  );
+  assert.match(
+    entrypoint,
+    /CODEINFO_BROWSER_RENDERER:-cpu\}" = "host_browser"[\s\S]*?node \/app\/browser\/host-browser-relay\.mjs/u,
+  );
 });
 
 test('compose stacks expose harness instructions while local uses live workflow overlays', () => {

@@ -1,0 +1,20 @@
+# Opt-in host Chromium relay. The wrapper adds this only after authenticated
+# broker health succeeds for the main or local stack.
+services:
+  server:
+    environment:
+      CODEINFO_BROWSER_RENDERER: host_browser
+      CODEINFO_HOST_BROWSER_URL: ${CODEINFO_HOST_BROWSER_URL}
+      CODEINFO_HOST_BROWSER_SCOPE: ${CODEINFO_HOST_BROWSER_SCOPE}
+      CODEINFO_HOST_BROWSER_GENERATION: ${CODEINFO_HOST_BROWSER_GENERATION}
+    volumes:
+      - type: bind
+        source: ./.codeinfo-host-browser.json
+        target: /run/codeinfo/host-browser.json
+        read_only: true
+        bind:
+          create_host_path: false
+
+  playwright-mcp:
+    environment:
+      PLAYWRIGHT_MCP_CDP_ENDPOINT: http://127.0.0.1:9222/playwright

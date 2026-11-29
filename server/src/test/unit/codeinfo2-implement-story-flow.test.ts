@@ -176,9 +176,7 @@ test('publication precedes the format decision, recovery break, and final report
   assert.match(recovery[0].label, /Orchestrate the full story/u);
   assertPublication(recovery, 1, 'working');
   assert.equal(recovery[3].type, 'break');
-});
 
-test('late cleanup delegates safe target stack reclamation and hands off its outcome', () => {
   const cleanup = flow.steps[26];
   const report = flow.steps[27];
   assert.equal(flow.steps[25].type, 'reingest');
@@ -193,9 +191,9 @@ test('late cleanup delegates safe target stack reclamation and hands off its out
     /shared\/test-stack-lifecycle\.md/u,
     /automated_testing_agent via codeinfo_agents\.run_agent_instruction/u,
     /all verified target test\/proof stacks/iu,
-    /stale prepared stacks/u,
-    /active or unknown owners/u,
-    /CodeInfo2 compose:local and the live harness/u,
+    /without eligibility gates based on active use, idle status, previous agent, staleness, or disposable classification/u,
+    /configured offsets/u,
+    /live CodeInfo2 harness/u,
     /persistent data deletion/u,
     /unrelated stacks/u,
     /No blanket stop/u,
@@ -204,6 +202,7 @@ test('late cleanup delegates safe target stack reclamation and hands off its out
   ]) {
     assert.match(prompt, requirement);
   }
+  assert.doesNotMatch(prompt, /wait for active work using its stacks to finish/u);
   assert.match(textOf(report), /cleanup outcome/u);
   assert.match(textOf(report), /missing or unavailable, say so/u);
 });

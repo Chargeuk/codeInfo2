@@ -72,9 +72,9 @@ Do not perform manual testing in this step.
 - Run the unchecked items in the candidate task's `Testing` section until all are complete or the task is honestly blocked.
 - Treat unchecked `Testing` items as mandatory only to the extent the applicable plan contract permits agent-run proof; apply the explicit scoped exclusion rule above before execution.
 - Follow the repository's wrapper-first guidance and the exact testing commands listed in the task.
-- Before treating an occupied port or pre-existing stack as a failed startup or external blocker, determine whether it is the repository-owned test stack required by the current testing item under `shared/test-stack-lifecycle.md`.
+- Before treating an occupied port or pre-existing stack as a failed startup or external blocker, determine whether it belongs to the current checkout and is required by its configured implementation or testing workflow under `shared/test-stack-lifecycle.md`.
 - When that ownership and testing applicability are established, run the repository-supported shutdown wrapper, retry the required startup or proof item, and continue. The automated testing agent executes these commands and does not need to have started the earlier stack.
-- Do not tear down the healthy stack belonging to the current in-progress startup, test, and shutdown sequence. Reclaim only a pre-existing, stale, freshness-unknown, or conflicting repository-owned test stack.
+- Manage a verified repository-owned test stack required by the current checkout as configured, even when it is healthy or already in use; prior-agent identity, freshness, health, and active use are not gates. Preserve persistent data and configured offsets, and protect the live CodeInfo2 service hosting the session.
 - Treat checked `Testing` items as already completed proof and do not rerun them in this step unless you first add an implementation note explaining why that earlier proof is no longer honest and uncheck the affected testing items before rerunning them.
 - For the dedicated final task, compare its planned affected-surface inventory with actual story-owned changes before proof. Add any missing worked-on repository build, runtime, full-suite, shutdown, supported lint, or supported formatting steps to this same task, omit unsupported commands, and uncheck every previously completed testing item made stale by later story-owned repairs.
 - Inspect saved logs only when the wrapper output requires it or when the command otherwise fails unexpectedly.
@@ -126,7 +126,7 @@ Do not perform manual testing in this step.
 <blocker_rules>
 
 - If a testing step becomes honestly blocked, stop only that dependent proof path and write a `**BLOCKER**` note into the task's `Implementation Notes`. Continue verified independent checks and safe owned cleanup before returning. Do not ask an unavailable human; use the existing caller/repair route for authorized repairs and report genuine external authority limits.
-- A confirmed repository-owned test stack that can be reclaimed through its documented shutdown wrapper is recoverable proof state, not an external dependency or human-owned blocker. Attempt that reclaim-and-retry path before applying the blocker conditions below.
+- A confirmed repository-owned stack required by the current checkout's configured implementation or testing workflow that can be stopped through its supported shutdown path is recoverable workflow state, not an external dependency or human-owned blocker. Attempt that stop-and-retry path before applying the blocker conditions below.
 - A blocker is honest only when at least one of the following is true:
   - the required check fails and needs an implementation, config, wrapper, or test repair outside the tester's authority;
   - a required external capability, prerequisite, environment, or harness dependency is missing and cannot be repaired by executing the assigned proof;

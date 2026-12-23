@@ -59,7 +59,7 @@ Never stop or restart:
 
 - the explicitly designated live CodeInfo2 service hosting the current session;
 - a stack owned by another repository or worktree;
-- a stack unrelated to the selected target repository's configured implementation or testing workflow, including during normal late-flow cleanup;
+- a stack outside the selected target repository's configured implementation or testing workflow, except during the parent-designated normal late cleanup when both its ownership by the selected checkout and its test or proof purpose have been verified;
 - or a stack whose ownership remains uncertain.
 
 An explicit user instruction may override a protected local-stack rule. A normal testing requirement does not.

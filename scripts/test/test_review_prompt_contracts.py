@@ -68,9 +68,9 @@ class ReviewPromptContractTests(unittest.TestCase):
                 testing_config = tomllib.loads(
                     read_text(f"{root}/automated_testing_agent/config.toml")
                 )
-                self.assertEqual(research_config["model"], "gpt-6-astra")
-                self.assertNotEqual(coding_config["model"], "gpt-6-astra")
-                self.assertNotEqual(testing_config["model"], "gpt-6-astra")
+                self.assertEqual(research_config["model"], "gpt-6.3-astra")
+                self.assertNotEqual(coding_config["model"], "gpt-6.3-astra")
+                self.assertNotEqual(testing_config["model"], "gpt-6.3-astra")
                 self.assertIn('[mcp_servers.codeinfo_agents]', config)
                 self.assertIn('${CODEINFO_AGENTS_MCP_PORT}', config)
                 self.assertIn('tool_timeout_sec = 86400', config)

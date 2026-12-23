@@ -5,8 +5,8 @@ import rootLock from '../../../../package-lock.json' with { type: 'json' };
 import rootPackage from '../../../../package.json' with { type: 'json' };
 import serverPackage from '../../../package.json' with { type: 'json' };
 
-const CODEX_VERSION = '0.172.0';
-const OPENAI_VERSION = '7.25.0';
+const CODEX_VERSION = '0.180.0';
+const OPENAI_VERSION = '7.82.1';
 const COPILOT_CLI_VERSION = '1.0.89';
 const COPILOT_SDK_VERSION = '1.0.15';
 const COPILOT_SDK_NODE_ENGINE = '^20.19.0 || >=22.12.0';

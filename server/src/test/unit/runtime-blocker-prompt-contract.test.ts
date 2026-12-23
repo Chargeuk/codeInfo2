@@ -8,7 +8,7 @@ const repoRoot = path.resolve(process.cwd(), '..');
 const readRepoFile = (relativePath: string) =>
   fs.readFileSync(path.join(repoRoot, relativePath), 'utf8');
 
-test('blocker repair prompts inspect the active Compose variant without restarting local', () => {
+test('blocker repair prompts inspect the active Compose variant and protect the appropriate service', () => {
   for (const relativePath of [
     'codeinfo_markdown/research_blocker_solution_and_prove_it.md',
     'codeinfo_markdown/research_blocker_impact_on_plan.md',
@@ -19,12 +19,30 @@ test('blocker repair prompts inspect the active Compose variant without restarti
     assert.match(prompt, /CODEINFO_RUNTIME_COMPOSE_FILE/u, relativePath);
     assert.match(prompt, /active/u, relativePath);
     assert.match(prompt, /Dockerfile/u, relativePath);
+  }
+
+  for (const relativePath of [
+    'codeinfo_markdown/research_blocker_solution_and_prove_it.md',
+    'codeinfo_markdown/research_blocker_impact_on_plan.md',
+  ]) {
+    const prompt = readRepoFile(relativePath);
     assert.match(prompt, /compose:local/iu, relativePath);
     assert.match(
       prompt,
       /(?:never|do not)[^.\n]*(?:stop|restart)/iu,
       relativePath,
     );
+  }
+
+  for (const relativePath of [
+    'codeinfo_markdown/deep_implementation_blocker_repair.md',
+    'codeinfo_markdown/research_implementation_blocker_repair.md',
+  ]) {
+    const prompt = readRepoFile(relativePath);
+    assert.match(prompt, /(?:protect|do not stop|never stop)[^\n]*live CodeInfo2 service[^\n]*session/iu, relativePath);
+    assert.doesNotMatch(prompt, /(?:do not|never)[^\n]*stop[^\n]*restart[^\n]*`compose:local`/iu, relativePath);
+    assert.doesNotMatch(prompt, /protected `compose:local` stack/iu, relativePath);
+    assert.doesNotMatch(prompt, /`compose:local`[^\n]*not stopped or restarted/iu, relativePath);
   }
 });
 

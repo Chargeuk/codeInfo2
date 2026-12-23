@@ -687,6 +687,23 @@
     },
     {
       "type": "llm",
+      "label": "Clean up verified target test and proof stacks",
+      "agentType": "research_agent",
+      "identifier": "codeinfo2_research_agent",
+      "continueOnFailure": true,
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            "Read $CODEINFO_ROOT/codeinfo_markdown/codeinfo2_implement_story/shared.md and $CODEINFO_ROOT/codeinfo_markdown/shared/test-stack-lifecycle.md. Resolve the selected target repository and applicable guidance. Delegate normal late-flow cleanup to automated_testing_agent via codeinfo_agents.run_agent_instruction with the verified absolute working_folder and applicable restrictions. Give it the verified target runtime scope, NO COMMIT/NO PUSH and a clear stopping point; include exactly: “Do not spawn or delegate to further sub-agents for this assignment.” Await its terminal result without intermediate monitoring.",
+            "Apply the shared lifecycle to all verified target test/proof stacks, without eligibility gates based on active use, idle status, previous agent, staleness, or disposable classification. Preserve unrelated stacks, the live CodeInfo2 harness, persistent data, and configured offsets. No blanket stop. The tester may update or remove only the verified target's stack manifest or receipt as part of safe teardown or recovery; forbid source, test, plan and configuration edits, persistent data deletion, builds and tests.",
+            "Hand off the cleanup outcome for the final report: stopped stacks, skips, leftovers, failures and reasons. If target verification or delegation is unavailable, report the limitation and unknown leftovers rather than claiming success."
+          ]
+        }
+      ]
+    },
+    {
+      "type": "llm",
       "label": "Report actual final local, remote, Jira and native proof outcomes",
       "agentType": "research_agent",
       "identifier": "codeinfo2_research_agent",
@@ -694,7 +711,7 @@
         {
           "role": "user",
           "content": [
-            "Read $CODEINFO_ROOT/codeinfo_markdown/codeinfo2_implement_story/shared.md and apply it. Read $CODEINFO_ROOT/codeinfo_markdown/codeinfo2_implement_story/finish.md and apply its existing report-only scope, separate native-child/publication/Jira outcomes and proof requirements with this complete-inventory clarification; no repairs, remote writes, review/task initialization, checks or extra flow execution here.",
+            "Read $CODEINFO_ROOT/codeinfo_markdown/codeinfo2_implement_story/shared.md and apply it. Read $CODEINFO_ROOT/codeinfo_markdown/codeinfo2_implement_story/finish.md and apply its existing report-only scope, separate native-child/publication/Jira outcomes and proof requirements with this complete-inventory clarification; no repairs, remote writes, review/task initialization, checks or extra flow execution here. Report the preceding target test/proof stack cleanup outcome, including exact safe skips, leftovers and reasons; if its result is missing or unavailable, say so rather than assuming success.",
             "Final accounting covers ALL accepted original completed, active and pending work with current applicable item-level evidence, not only new work or the final child's task count. Preserve immutable source identities and confirmed mappings across layouts/path changes, checked implementation, statuses, historical evidence and outstanding local/reserved proof. For each required actually launched child, report its authoritative identity, terminal status and actual implementation/review/repair evidence. Human-only testing does not waive a whole child review or its permitted repair cycle. A child or outcome unavailable due to a genuine safety/compliance blocker remains honestly incomplete, without invented IDs, receipts, proof passes or a human-testing scope-skip claim. Keep excluded testing external/human-pending, never human acceptance complete or failed/missing agent proof. Report missing/uncertain mappings or synchronization and unresolved authorized obligations separately; metadata, successful Jira calls, helper/format counts, launch or aggregate worker success is not completion. Match review/disposition/continuation evidence to the selected story, plan/branch and actual review identity; unrelated residue is neither completion, findings nor a false blocker, while real writer/no-race limitations and unrelated history remain protected. This prevents a complete-looking remaining-work report from hiding accepted historical work or missing proof."
           ]
         }

@@ -525,12 +525,15 @@ test('codex models expose the Story 56 provider-neutral Agent Flags and workspac
       'sandbox_mode = "workspace-write"',
       'model_reasoning_summary = "detailed"',
       'model_verbosity = "low"',
-      'web_search_mode = "cached"',
+      'web_search = "cached"',
+      '',
+      '[sandbox_workspace_write]',
+      'network_access = false',
       '',
     ].join('\n'),
   );
   env.set('Codex_model_list', 'alpha');
-  env.set('Codex_network_access_enabled', 'false');
+  env.set('Codex_network_access_enabled', 'true');
   setCodexDetection({
     available: true,
     authPresent: true,

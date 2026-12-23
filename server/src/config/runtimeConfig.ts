@@ -96,9 +96,7 @@ type CodexChatConfigRootOverrides = {
   model?: string;
   approval_policy?: string;
   sandbox_mode?: string;
-  network_access_enabled?: boolean;
   web_search?: string;
-  web_search_mode?: string;
   model_reasoning_effort?: string;
   model_reasoning_summary?: string;
   model_verbosity?: string;
@@ -263,9 +261,9 @@ const CHAT_CONFIG_TEMPLATES: Record<ChatProviderId, string> = {
     'model_reasoning_effort = "high"',
     'approval_policy = "on-request"',
     'sandbox_mode = "danger-full-access"',
-    'network_access_enabled = true',
     'web_search = "live"',
     '',
+    // Leave network access unset in generated configs so env defaults still apply.
     CODE_INFO_MCP_SERVER_BLOCK.trimEnd(),
     CODEINFO_AGENTS_MCP_SERVER_BLOCK.trimEnd(),
     '',
@@ -472,13 +470,16 @@ async function acquireChatConfigLock(
         pid: process.pid,
       });
       if (attempt > 0) {
-        appendRuntimeTestDiagnostic('runtime.chat_config_lock_acquired_after_retry', {
-          chatConfigPath,
-          lockPath,
-          attempts: attempt + 1,
-          waitedMs: Date.now() - startedAt,
-          pid: process.pid,
-        });
+        appendRuntimeTestDiagnostic(
+          'runtime.chat_config_lock_acquired_after_retry',
+          {
+            chatConfigPath,
+            lockPath,
+            attempts: attempt + 1,
+            waitedMs: Date.now() - startedAt,
+            pid: process.pid,
+          },
+        );
       }
       return async () => {
         await handle?.close().catch(() => {});
@@ -558,6 +559,15 @@ const toWebSearchMode = (
   if (normalized === 'false') return 'disabled';
   return undefined;
 };
+
+export function getConfiguredCodexNetworkAccess(
+  config: RuntimeTomlConfig | undefined,
+): boolean | undefined {
+  const sandbox = config?.sandbox_workspace_write;
+  return isRecord(sandbox) && typeof sandbox.network_access === 'boolean'
+    ? sandbox.network_access
+    : undefined;
+}
 
 function cloneConfig(input: RuntimeTomlConfig): RuntimeTomlConfig {
   return structuredClone(input) as RuntimeTomlConfig;
@@ -792,21 +802,32 @@ export function normalizeRuntimeConfig(
   const rawFeatures = isRecord(normalized.features) ? normalized.features : {};
   const features: Record<string, unknown> = { ...rawFeatures };
   const rawTools = normalized.tools;
-  const hasCanonicalTools = hasOwn(normalized, 'tools');
-  const hasCanonicalViewImage =
-    isRecord(rawTools) && hasOwn(rawTools, 'view_image');
-  const tools = isRecord(rawTools)
-    ? { ...rawTools }
-    : ({} as Record<string, unknown>);
+  const tools = isRecord(rawTools) ? { ...rawTools } : undefined;
+  const toolsViewImage = toBoolean(tools?.view_image);
+  const featureViewImage = toBoolean(features.view_image_tool);
+  // Keep the previous tools alias ahead of the older feature alias, while
+  // honoring the canonical feature even when it is explicitly disabled.
+  if (!hasOwn(features, 'view_image')) {
+    const viewImage = toolsViewImage ?? featureViewImage;
+    if (viewImage !== undefined) features.view_image = viewImage;
+  }
+  if (tools && toolsViewImage !== undefined) delete tools.view_image;
+  if (featureViewImage !== undefined) delete features.view_image_tool;
 
-  const viewImageAlias = hasOwn(features, 'view_image_tool')
-    ? toBoolean(features.view_image_tool)
-    : undefined;
-  if (viewImageAlias !== undefined) {
-    if (!hasCanonicalViewImage) {
-      tools.view_image = viewImageAlias;
+  // Older generated configs stored this flag at the root. Move it without
+  // replacing any configured workspace-write roots or other sandbox options.
+  const networkAccess = normalized.network_access_enabled;
+  const workspaceSandbox = normalized.sandbox_workspace_write;
+  if (
+    typeof networkAccess === 'boolean' &&
+    (workspaceSandbox === undefined || isRecord(workspaceSandbox))
+  ) {
+    const sandbox = { ...workspaceSandbox };
+    if (!hasOwn(sandbox, 'network_access')) {
+      sandbox.network_access = networkAccess;
     }
-    delete features.view_image_tool;
+    normalized.sandbox_workspace_write = sandbox;
+    delete normalized.network_access_enabled;
   }
 
   const hasCanonicalWebSearch = hasOwn(normalized, 'web_search');
@@ -837,18 +858,12 @@ export function normalizeRuntimeConfig(
     delete features.web_search_request;
   }
 
-  if (hasCanonicalTools) {
-    if (isRecord(rawTools)) {
-      if (Object.keys(tools).length > 0) {
-        normalized.tools = tools;
-      } else {
-        delete normalized.tools;
-      }
+  if (tools) {
+    if (Object.keys(tools).length > 0) {
+      normalized.tools = tools;
     } else {
-      normalized.tools = rawTools;
+      delete normalized.tools;
     }
-  } else if (Object.keys(tools).length > 0) {
-    normalized.tools = tools;
   }
 
   if (Object.keys(features).length > 0) {
@@ -910,13 +925,17 @@ const TOP_LEVEL_STRING_KEYS = new Set([
   'model',
   'model_reasoning_effort',
   'model_reasoning_summary',
+  'model_verbosity',
   'model_provider',
   'approval_policy',
   'sandbox_mode',
   'personality',
   'cli_auth_credentials_store',
 ]);
-const TOP_LEVEL_BOOLEAN_KEYS = new Set(['hide_agent_reasoning']);
+const TOP_LEVEL_BOOLEAN_KEYS = new Set([
+  'hide_agent_reasoning',
+  'network_access_enabled',
+]);
 const TOP_LEVEL_INTEGER_KEYS = new Set(['model_auto_compact_token_limit']);
 
 const ALLOWED_WEB_SEARCH = new Set(['live', 'cached', 'disabled']);
@@ -1225,7 +1244,21 @@ export function validateRuntimeConfig(
           `invalid type at ${pathLabel}.${key}: expected one of live|cached|disabled`,
         );
       }
-      sanitized.web_search = value;
+      sanitized[key] = value;
+      continue;
+    }
+
+    if (key === 'sandbox_workspace_write') {
+      const sandbox = collectRecord(source, key, pathLabel);
+      if (
+        hasOwn(sandbox, 'network_access') &&
+        typeof sandbox.network_access !== 'boolean'
+      ) {
+        throw new Error(
+          `invalid type at ${pathLabel}.sandbox_workspace_write.network_access: expected boolean`,
+        );
+      }
+      sanitized.sandbox_workspace_write = sandbox;
       continue;
     }
 
@@ -1300,6 +1333,7 @@ export function validateRuntimeConfig(
           continue;
         }
         if (
+          featureKey === 'view_image' ||
           featureKey === 'view_image_tool' ||
           featureKey === 'web_search_request' ||
           featureKey === 'fast_mode'
@@ -1496,18 +1530,21 @@ const upsertRootTomlScalar = (
 ): string => {
   const rendered = `${key} = ${toTomlScalar(value)}`;
   const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const existingLine = new RegExp(`^${escapedKey}\\s*=.*$`, 'mu');
-  if (existingLine.test(rawConfig)) {
-    return rawConfig.replace(existingLine, rendered);
+  const existingLine = new RegExp(
+    `^[ \\t]*(?:${escapedKey}|"${escapedKey}"|'${escapedKey}')[ \\t]*=.*$`,
+    'mu',
+  );
+  const firstTableIndex = rawConfig.search(/^[ \t]*\[/mu);
+  const root =
+    firstTableIndex === -1 ? rawConfig : rawConfig.slice(0, firstTableIndex);
+  const tables = firstTableIndex === -1 ? '' : rawConfig.slice(firstTableIndex);
+  if (existingLine.test(root)) {
+    return root.replace(existingLine, () => rendered) + tables;
   }
 
-  const lines = rawConfig.split('\n');
-  const firstTableIndex = lines.findIndex((line) =>
-    line.trimStart().startsWith('['),
-  );
-  const insertIndex = firstTableIndex === -1 ? lines.length : firstTableIndex;
-  lines.splice(insertIndex, 0, rendered);
-  return lines.join('\n');
+  const newline = rawConfig.includes('\r\n') ? '\r\n' : '\n';
+  const separator = root && !root.endsWith('\n') ? newline : '';
+  return `${root}${separator}${rendered}${newline}${tables}`;
 };
 
 const applyCodexChatConfigRootOverrides = (
@@ -1686,12 +1723,17 @@ async function maybeAugmentExistingProviderChatConfig(params: {
       templateConfig,
       params.provider,
     );
+    // Older generated Codex configs included a true network default. Ignore
+    // that exact setting here so those configs can still receive reserved MCPs.
     if (
-      !isDeepStrictEqual(
-        normalizeRuntimeConfig(currentWithoutReserved),
-        normalizeRuntimeConfig(templateWithoutReserved),
-      )
+      params.provider === 'codex' &&
+      isDeepStrictEqual(currentWithoutReserved.sandbox_workspace_write, {
+        network_access: true,
+      })
     ) {
+      delete currentWithoutReserved.sandbox_workspace_write;
+    }
+    if (!isDeepStrictEqual(currentWithoutReserved, templateWithoutReserved)) {
       return { outcome: 'noop' };
     }
 
@@ -2308,8 +2350,13 @@ export async function materializeRepositoryBackedCodexChatHome(params: {
     );
     assertNoUnresolvedRequiredMcpPlaceholders(normalizedRuntimeChatConfig);
 
+    // Codex loads the home-level config when the SDK leaves the model unset
+    // to preserve native conversation threads.
+    const runtimeBaseConfig = applyCodexChatConfigRootOverrides(baseConfigRaw, {
+      model: params.overrides.model,
+    });
     await Promise.all([
-      fs.writeFile(runtimeBaseConfigPath, baseConfigRaw, 'utf8'),
+      fs.writeFile(runtimeBaseConfigPath, runtimeBaseConfig, 'utf8'),
       fs.writeFile(runtimeChatConfigPath, normalizedRuntimeChatConfig, 'utf8'),
     ]);
 

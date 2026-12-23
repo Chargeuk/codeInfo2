@@ -2125,6 +2125,22 @@ test('repository-backed codex chat keeps the saved thread across a contradictory
     error.code = 'ENOENT';
     throw error;
   });
+  await fs.writeFile(
+    path.join(String(tempCodexHomeForTest), 'chat', 'config.toml'),
+    [
+      'model = "gpt-6-luna"',
+      'sandbox_mode = "danger-full-access"',
+      'approval_policy = "on-request"',
+      'model_reasoning_effort = "high"',
+      'web_search = "live"',
+      '',
+      '[sandbox_workspace_write]',
+      'network_access = true',
+      'writable_roots = ["/data"]',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
   class RepositoryBackedRolloutThread extends MockThread {
     constructor(
       id: string,
@@ -2225,6 +2241,13 @@ test('repository-backed codex chat keeps the saved thread across a contradictory
         conversationId,
         message: 'Reply with only READY.',
         working_folder: workingRepo,
+        agentFlags: {
+          sandboxMode: 'workspace-write',
+          approvalPolicy: 'never',
+          modelReasoningEffort: 'low',
+          networkAccessEnabled: false,
+          webSearchMode: 'disabled',
+        },
       }),
     )
     .expect(202);
@@ -2240,11 +2263,18 @@ test('repository-backed codex chat keeps the saved thread across a contradictory
     lastCapturedCodexOptions?.env?.CODEX_HOME ?? '',
   );
   assert.notEqual(firstRuntimeHome, tempCodexHomeForTest);
-  assert.equal(
-    (lastCapturedCodexOptions?.config as Record<string, unknown> | undefined)
-      ?.model,
-    undefined,
-  );
+  const sdkConfig = lastCapturedCodexOptions?.config;
+  assert.equal(sdkConfig?.model, undefined);
+  assert.equal(sdkConfig?.sandbox_mode, 'workspace-write');
+  assert.equal(sdkConfig?.approval_policy, 'never');
+  assert.equal(sdkConfig?.model_reasoning_effort, 'low');
+  assert.equal(sdkConfig?.web_search, 'disabled');
+  assert.deepEqual(sdkConfig?.sandbox_workspace_write, {
+    network_access: false,
+    writable_roots: ['/data'],
+  });
+  assert.equal(mockCodex.lastStartOptions?.sandboxMode, undefined);
+  assert.equal(mockCodex.lastStartOptions?.networkAccessEnabled, undefined);
   const runtimeChatConfig = await fs.readFile(
     path.join(firstRuntimeHome, 'chat', 'config.toml'),
     'utf8',

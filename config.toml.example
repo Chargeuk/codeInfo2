@@ -1,9 +1,9 @@
 model = "gpt-6.1-sol"
 model_reasoning_effort = "high"
+web_search = "live"
 
 [features]
-web_search_request = true
-view_image_tool = true
+view_image = true
 
 [mcp_servers]
 [mcp_servers.context7]

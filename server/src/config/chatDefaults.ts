@@ -4,6 +4,7 @@ import {
   type ChatProviderId,
 } from '@codeinfo2/common';
 import {
+  getConfiguredCodexNetworkAccess,
   getProviderChatConfigPath,
   loadProviderChatDefaultsSnapshotSync,
 } from './runtimeConfig.js';
@@ -105,6 +106,7 @@ export type ResolvedCodexChatDefaults = {
     modelReasoningEffort: 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
     model: string;
     webSearch: CodexWebSearchMode;
+    networkAccessEnabled?: boolean;
   };
   sources: {
     sandboxMode: CodexDefaultSource;
@@ -388,6 +390,7 @@ export const resolveCodexChatDefaults = (params?: {
     warnings.push(warningForInvalidChatConfig('model'));
   }
 
+  const configNetworkAccess = getConfiguredCodexNetworkAccess(config);
   const configWebSearch = parseModeBoolean(config?.web_search);
   if (config && hasOwn(config, 'web_search') && configWebSearch === undefined) {
     warnings.push(warningForInvalidChatConfig('web_search'));
@@ -495,6 +498,9 @@ export const resolveCodexChatDefaults = (params?: {
       modelReasoningEffort: modelReasoningEffort.value,
       model: model.value,
       webSearch: webSearch.value,
+      ...(configNetworkAccess !== undefined
+        ? { networkAccessEnabled: configNetworkAccess }
+        : {}),
     },
     sources: {
       sandboxMode: sandboxMode.source,

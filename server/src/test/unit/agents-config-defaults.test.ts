@@ -83,8 +83,11 @@ describe('Agent config defaults', () => {
       features: { view_image_tool: true, keep_this: true },
     });
 
-    assert.deepEqual(normalized.tools, { view_image: true });
-    assert.deepEqual(normalized.features, { keep_this: true });
+    assert.equal(normalized.tools, undefined);
+    assert.deepEqual(normalized.features, {
+      keep_this: true,
+      view_image: true,
+    });
     assert.equal(
       (normalized.features as Record<string, unknown>).view_image_tool,
       undefined,
@@ -108,11 +111,16 @@ describe('Agent config defaults', () => {
     const normalized = normalizeRuntimeConfig({
       web_search: 'cached',
       tools: { view_image: true },
-      features: { web_search_request: false, view_image_tool: false },
+      features: {
+        web_search_request: false,
+        view_image_tool: true,
+        view_image: false,
+      },
     });
 
     assert.equal(normalized.web_search, 'cached');
-    assert.deepEqual(normalized.tools, { view_image: true });
+    assert.equal(normalized.tools, undefined);
+    assert.deepEqual(normalized.features, { view_image: false });
     assert.equal(
       (normalized.features as Record<string, unknown>)?.web_search_request,
       undefined,

@@ -1760,9 +1760,10 @@ flowchart LR
   - chat runtime config: `./codex/chat/config.toml`
   - agent runtime config: `codex_agents/<agent>/config.toml` (resolved via `discoverAgents` metadata when `agentName` is provided)
 - Read-time normalization is deterministic and canonical-output only:
-  - `features.view_image_tool` is accepted as legacy input alias and normalized to `tools.view_image`
+  - `features.view_image_tool` and `tools.view_image` are accepted as input aliases and normalized to `features.view_image`
   - `features.web_search_request` (and top-level `web_search_request`) are accepted as input aliases and normalized to top-level `web_search` mode
-  - canonical keys (`tools.view_image`, `web_search`) win if both canonical and alias keys are present
+  - legacy top-level `network_access_enabled` maps to `sandbox_workspace_write.network_access`; the canonical setting wins when both are present
+  - canonical keys (`features.view_image`, `web_search`) win if both canonical and alias keys are present
 - Chat runtime bootstrap is copy-once and non-destructive:
   - if `./codex/chat/config.toml` is missing and `./codex/config.toml` exists, copy base to chat once
   - existing chat config is never overwritten
@@ -6673,7 +6674,7 @@ flowchart TD
   - merge rule: `effectiveProjects = { ...baseProjects, ...agentProjects }`.
   - non-project behavior keys from shared `./codex/config.toml` must not override named-agent behavior.
 - Normalization rules are canonical and read-time only:
-  - input alias `features.view_image_tool` normalizes to canonical `tools.view_image`.
+  - input aliases `features.view_image_tool` and `tools.view_image` normalize to canonical `features.view_image`.
   - input aliases `features.web_search_request` and top-level `web_search_request` normalize to canonical top-level `web_search`.
   - canonical keys win when canonical and alias keys are both present.
 - Device-auth contract remains strict and shared-home based:
@@ -6705,9 +6706,9 @@ web_search_request = true
 After (canonical keys + strict shared auth contract):
 
 ```toml
-[tools]
-view_image = true
 web_search = "live"
+[features]
+view_image = true
 ```
 
 ```json

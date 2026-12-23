@@ -316,6 +316,18 @@ test('proposal self-assessment stages reference their intended prompt', () => {
   }
 });
 
+test('saved-plan reviews delegate to the max research agent from the main agent', () => {
+  const early = flow.steps[6].then?.[4] as Step;
+  const recovery = flow.steps[6].then?.[7].steps?.[11] as Step;
+  for (const stage of [early, recovery]) {
+    assert.equal(stage.agentType, 'research_agent');
+    assert.equal(stage.identifier, 'codeinfo2_research_agent');
+    assert.match(textOf(stage), /NEW CLEAN research_agent_max/u);
+    assert.match(textOf(stage), /agentName research_agent_max/u);
+    assert.match(textOf(stage), /same research_agent_max for scoped follow-ups/u);
+  }
+});
+
 // These assertions cover instruction text, not future agent execution.
 test('all base integrations preserve wanted human edits alongside existing boundaries', () => {
   const merges = all.filter((step) =>

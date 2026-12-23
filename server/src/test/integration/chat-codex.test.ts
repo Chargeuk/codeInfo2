@@ -165,7 +165,7 @@ function createUnavailableCopilotLifecycle() {
 const test = (name: string, fn: () => Promise<void> | void) =>
   nodeTest(name, async () => {
     beginScopedTestEnvIsolation({
-      Codex_model_list: 'gpt-6.1-sol,gpt-6-luna,gpt-6-astra',
+      Codex_model_list: 'gpt-6.1-sol,gpt-6-luna,gpt-6.3-astra',
     });
     clearScopedTestEnvValue('CODEX_WORKDIR');
     clearScopedTestEnvValue('CODEINFO_CODEX_WORKDIR');
@@ -1038,17 +1038,24 @@ test('codex stream publishes one terminal event per turn for tool-interleaved no
           item: {
             type: 'mcp_tool_call',
             id: 'call-1',
-            name: 'VectorSearch',
+            server: 'codeinfo',
+            tool: 'VectorSearch',
             arguments: '{"query":"hi"}',
+            status: 'in_progress',
           },
-        } as unknown as ThreadEvent;
+        } as ThreadEvent;
         yield {
           type: 'item.completed',
           item: {
             type: 'mcp_tool_call',
             id: 'call-1',
+            server: 'codeinfo',
+            tool: 'VectorSearch',
+            arguments: '{"query":"hi"}',
+            status: 'completed',
             result: {
-              content: [{ type: 'application/json', json: { ok: true } }],
+              content: [{ type: 'text', text: '{"ok":true}' }],
+              structured_content: { ok: true },
             },
           },
         } as ThreadEvent;

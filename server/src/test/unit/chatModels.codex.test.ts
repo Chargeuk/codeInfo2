@@ -592,7 +592,7 @@ test('codex model list CSV trims, drops empties, and de-duplicates', async () =>
   await setCodexHome();
   env.set(
     'Codex_model_list',
-    ' gpt-6-luna , , gpt-6.1-sol, gpt-6.1-sol , gpt-6-astra , gpt-6.1-sol , gpt-6-luna, gpt-6-luna ',
+    ' gpt-6-luna , , gpt-6.1-sol, gpt-6.1-sol , gpt-6.3-astra , gpt-6.1-sol , gpt-6-luna, gpt-6-luna ',
   );
   setCodexDetection({
     available: true,
@@ -608,7 +608,7 @@ test('codex model list CSV trims, drops empties, and de-duplicates', async () =>
     const modelKeys = res.body.models.map(
       (model: { key: string }) => model.key,
     );
-    assert.deepEqual(modelKeys, ['gpt-6.1-sol', 'gpt-6-luna', 'gpt-6-astra']);
+    assert.deepEqual(modelKeys, ['gpt-6.1-sol', 'gpt-6-luna', 'gpt-6.3-astra']);
   } finally {
     await stopServer(server);
   }
@@ -634,8 +634,7 @@ test('codex model list empty CSV falls back with warning', async () => {
       'gpt-6.1-sol',
       'gpt-6.1-terra',
       'gpt-6-luna',
-      'gpt-6-astra',
-      'gpt-6.2-astra',
+      'gpt-6.3-astra',
       'gpt-6.2-sol',
     ]);
     assert.ok(
@@ -668,8 +667,7 @@ test('codex model list whitespace-only CSV falls back with warning', async () =>
       'gpt-6.1-sol',
       'gpt-6.1-terra',
       'gpt-6-luna',
-      'gpt-6-astra',
-      'gpt-6.2-astra',
+      'gpt-6.3-astra',
       'gpt-6.2-sol',
     ]);
     assert.ok(

@@ -61,7 +61,7 @@ test('shared provider order is codex, copilot, lmstudio', () => {
 test('same-provider model repair keeps the requested provider when that provider is healthy but the requested model is missing there', () => {
   const result = resolveRuntimeProviderSelection({
     requestedProvider: 'codex',
-    requestedModel: 'gpt-6-astra',
+    requestedModel: 'gpt-6.3-astra',
     codex: {
       available: true,
       models: ['gpt-6-luna', 'gpt-6.1-sol'],
@@ -209,7 +209,7 @@ test('endpoint-aware selection fails closed when the provider bootstrap is degra
 test('endpoint-aware selection repairs to the first selectable model on the same endpoint before broader fallback', () => {
   const result = resolveRuntimeProviderSelection({
     requestedProvider: 'codex',
-    requestedModel: 'gpt-6-astra',
+    requestedModel: 'gpt-6.3-astra',
     endpoint: {
       endpointId: 'https://alpha.example/v1',
       available: true,
@@ -242,7 +242,7 @@ test('endpoint-aware selection repairs to the first selectable model on the same
 test('endpoint-aware selection falls back to the same provider native path before cross-provider fallback when the endpoint is unavailable', () => {
   const result = resolveRuntimeProviderSelection({
     requestedProvider: 'codex',
-    requestedModel: 'gpt-6-astra',
+    requestedModel: 'gpt-6.3-astra',
     endpoint: {
       endpointId: 'https://alpha.example/v1',
       available: false,
@@ -308,7 +308,7 @@ test('endpoint-aware selection reaches cross-provider fallback only after the en
 test('endpoint-aware selection can fail in place when a pinned endpoint becomes unavailable', () => {
   const result = resolveRuntimeProviderSelection({
     requestedProvider: 'codex',
-    requestedModel: 'gpt-6-astra',
+    requestedModel: 'gpt-6.3-astra',
     endpoint: {
       endpointId: 'https://alpha.example/v1',
       available: false,
@@ -333,7 +333,7 @@ test('endpoint-aware selection can fail in place when a pinned endpoint becomes 
     },
   });
   assert.equal(result.executionProvider, 'codex');
-  assert.equal(result.executionModel, 'gpt-6-astra');
+  assert.equal(result.executionModel, 'gpt-6.3-astra');
   assert.equal(result.executionPath, 'unavailable');
   assert.equal(result.endpointId, 'https://alpha.example/v1');
   assert.equal(result.decision, 'unavailable');

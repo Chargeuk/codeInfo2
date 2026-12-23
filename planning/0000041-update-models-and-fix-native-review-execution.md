@@ -27,7 +27,7 @@ This work will update model selection and review execution instructions, preserv
 
 - Reconfirm the literal inventory before editing and apply the mapping above to active defaults, bootstrap templates, example configurations and the inner native Codex review prompt.
 - Cover `server/src/config/chatDefaults.ts`, `codexConfig.ts`, `runtimeConfig.ts` and `codexEnvDefaults.ts`, plus `server/src/routes/chatDiscovery.ts`, agent and command fallbacks, `server/src/flows/service.ts`, `config.toml.example` and `codeinfo_markdown/run_codex_review_workspace.md`.
-- Deduplicate the default catalog so it contains `gpt-6.1-sol`, `gpt-6-luna` and the existing `gpt-6-astra`. Preserve explicit configuration overrides and existing reasoning settings where supported.
+- Deduplicate the default catalog so it contains `gpt-6.1-sol`, `gpt-6-luna` and the then-current Astra model (later current ID `gpt-6.3-astra`). Preserve explicit configuration overrides and existing reasoning settings where supported.
 - Update current documentation. Distinguish superseded historical descriptions from active settings and preserve immutable review evidence rather than rewriting what previously ran.
 - Record any remaining obsolete references with their purpose. Do not silently migrate saved conversation identities or existing provider-home configurations.
 

@@ -76,6 +76,19 @@ test('manual and automated proof prompts consume the shared lifecycle at every r
   assert.match(automated, /does not need to have started the earlier stack/u);
   assert.match(automated, /recoverable workflow state, not an external dependency or human-owned blocker/u);
 
+  for (const relativePath of [
+    'codeinfo_markdown/run_automated_proof_and_fix_issues.md',
+    'codeinfo_markdown/deep_implementation_blocker_repair.md',
+    'codeinfo_markdown/research_implementation_blocker_repair.md',
+  ]) {
+    const content = await read(relativePath);
+    assert.match(
+      content,
+      /wrapper only (?:when|if) it preserves[^\n]*persistent data; otherwise use a verified exact[- ]project(?:\s*\/\s*|\s+and\s+)configuration volume-preserving stop path/iu,
+      relativePath,
+    );
+  }
+
   const visualPreflight = await read(
     'codeinfo_markdown/preflight_visual_diagnosis_current_task.md',
   );

@@ -83,7 +83,7 @@ function collectProductionFlowAgentTypes(
   return agentTypes;
 }
 
-test('root compose inventory for Task 11 remains scoped to the checked-in files', () => {
+test('root compose inventory remains scoped to the checked-in files', () => {
   const rootComposeFiles = execFileSync('git', ['ls-files', '-z', '--cached'], {
     cwd: repoRoot,
     encoding: 'utf8',
@@ -96,6 +96,9 @@ test('root compose inventory for Task 11 remains scoped to the checked-in files'
     .sort();
 
   assert.deepEqual(rootComposeFiles, [
+    'docker-compose.codex-sqlite-seed.yml',
+    'docker-compose.codex-sqlite-state-seed.yml',
+    'docker-compose.codex-sqlite.yml',
     'docker-compose.e2e.yml',
     'docker-compose.local.yml',
     'docker-compose.nvidia-ubuntu.yml',

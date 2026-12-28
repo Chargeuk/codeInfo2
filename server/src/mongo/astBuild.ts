@@ -21,7 +21,7 @@ const UUID_PATTERN =
 const activeBuilds = new Map<string, string>();
 const readersByStorageRoot = new Map<string, number>();
 const deferredCleanupRoots = new Set<string>();
-const cleanupByRoot = new Map<string, Promise<void>>();
+let cleanupTail = Promise.resolve();
 let readersSelecting = 0;
 
 export class AstRebuildRequestError extends Error {
@@ -166,8 +166,9 @@ export async function beginAstBuild(
     ) {
       throw new Error('AST build could not acquire its storage target');
     }
+    // A fresh storage key lets the retry proceed while old rows are deleted.
     if (previous || current?.retiredStorageRoots?.length)
-      await queueCleanup(root);
+      void queueCleanup(root);
     return storageRoot;
   } catch (error) {
     releaseBuild(root, storageRoot);
@@ -325,26 +326,46 @@ export async function requestAstRebuild(root: string): Promise<void> {
 }
 
 function queueCleanup(root: string): Promise<void> {
-  const pending = cleanupByRoot.get(root) ?? Promise.resolve();
-  const operation: Promise<void> = pending
-    .then(() => cleanupRetiredAst(root))
-    .catch((error: unknown) => {
+  // Each repository can have large retired versions. Use one worker so startup
+  // recovery cannot fan out deletions across all repositories at once.
+  cleanupTail = cleanupTail.then(async () => {
+    const started = performance.now();
+    try {
+      const storageCount = await cleanupRetiredAst(root);
+      if (storageCount > 0) {
+        baseLogger.info(
+          {
+            event: 'ast-build-cleanup-complete',
+            root,
+            storageCount,
+            durationMs: Math.round(performance.now() - started),
+          },
+          'Retired AST storage removed',
+        );
+      }
+    } catch (error) {
       // Cleanup can be retried at startup or on the next build. Publication must
       // stay successful once the switch is durable.
       baseLogger.warn(
         {
           event: 'ast-build-cleanup-deferred',
           root,
+          durationMs: Math.round(performance.now() - started),
           error: error instanceof Error ? error.name : undefined,
         },
-        'AST build cleanup deferred',
+        'AST build cleanup will retry at startup or on a later build',
       );
-    })
-    .finally(() => {
-      if (cleanupByRoot.get(root) === operation) cleanupByRoot.delete(root);
-    });
-  cleanupByRoot.set(root, operation);
-  return operation;
+    }
+  });
+  return cleanupTail;
+}
+
+export async function waitForAstBuildCleanupForTest(): Promise<void> {
+  let pending: Promise<void>;
+  do {
+    pending = cleanupTail;
+    await pending;
+  } while (pending !== cleanupTail);
 }
 
 async function deleteRows<T>(model: Model<T>, storageRoot: string) {
@@ -371,7 +392,8 @@ async function deleteRows<T>(model: Model<T>, storageRoot: string) {
 async function cleanupRetiredAst(root: string) {
   requireConnection();
   const current = await readCoverage(root);
-  if (!current || !isAbsolute(root)) return;
+  if (!current || !isAbsolute(root)) return 0;
+  let storageCount = 0;
   for (const storageRoot of current.retiredStorageRoots ?? []) {
     // Retired keys never become active again. The real root may be purged only
     // after this repository has a verified published replacement.
@@ -414,7 +436,9 @@ async function cleanupRetiredAst(root: string) {
     if (!result.acknowledged || result.matchedCount !== 1) {
       throw new Error('AST build cleanup accounting was incomplete');
     }
+    storageCount += 1;
   }
+  return storageCount;
 }
 
 export async function recoverAstBuilds(): Promise<void> {
@@ -433,7 +457,9 @@ export async function recoverAstBuilds(): Promise<void> {
       if (buildingStorageRoot && !activeBuilds.has(root)) {
         await retireBuild(root, buildingStorageRoot);
       }
-      await queueCleanup(root);
+      // Queue replay can proceed once interrupted storage is retired durably.
+      // The server does not need to finish deleting rows before it can listen.
+      void queueCleanup(root);
     } catch {
       baseLogger.warn(
         { event: 'ast-build-recovery-deferred', root: coverage.root },

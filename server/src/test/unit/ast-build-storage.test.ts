@@ -11,6 +11,7 @@ import {
   readAstSnapshot,
   recoverAstBuilds,
   requestAstRebuild,
+  waitForAstBuildCleanupForTest,
 } from '../../mongo/astBuild.js';
 import { AstCoverageModel, type AstCoverage } from '../../mongo/astCoverage.js';
 import { AstEdgeModel } from '../../mongo/astEdge.js';
@@ -24,6 +25,7 @@ import {
   listAstSymbolsByRoot,
 } from '../../mongo/repo.js';
 import { mockMongoReadyState } from '../support/mockMongoReadyState.js';
+import { waitForTestCondition } from '../support/testTimeouts.js';
 
 type StoredCoverage = Pick<AstCoverage, 'root'> & Partial<AstCoverage>;
 type FilterValue = string | null | { $ne: string | boolean };
@@ -58,7 +60,11 @@ function fakeMongo(t: TestContext) {
   const coverage = new Map<string, StoredCoverage>();
   const ingestFiles = new Set<string>();
   const runningJobs = new Set<string>();
-  const faults = { losePublishReply: false, failNextDelete: false };
+  const faults: {
+    losePublishReply: boolean;
+    failNextDelete: boolean;
+    beforeDelete?: (storageRoot: string) => Promise<void>;
+  } = { losePublishReply: false, failNextDelete: false };
   const updates: CoverageUpdate[] = [];
   t.mock.method(AstCoverageModel, 'findOne', (filter: CoverageFilter) => {
     const match = Array.from(coverage.values()).find((row) =>
@@ -172,6 +178,7 @@ function fakeMongo(t: TestContext) {
       'deleteMany',
       ({ root, _id }: { root: string; _id: { $in: string[] } }) => ({
         exec: async () => {
+          await faults.beforeDelete?.(root);
           if (faults.failNextDelete) {
             faults.failNextDelete = false;
             throw new Error('simulated cleanup failure');
@@ -268,6 +275,7 @@ test('publication switches coverage and pointer together, retaining a legacy rea
     finishSelect.open();
     await readStarted.wait;
     await recoverAstBuilds();
+    await waitForAstBuildCleanupForTest();
     assert.ok(
       db.collections.every(({ rows }) => rows.get(root)?.length === 1001),
     );
@@ -349,15 +357,71 @@ test('startup reclaims abandoned storage, retries cleanup failures, and rejects 
   }
   db.faults.failNextDelete = true;
   await recoverAstBuilds();
+  await waitForAstBuildCleanupForTest();
   assert.equal(db.coverage.get(root)?.buildingStorageRoot, undefined);
   assert.ok(db.coverage.get(root)?.retiredStorageRoots?.includes(stale));
   assert.equal(await needsAstRebuild(root), true);
   await recoverAstBuilds();
+  await waitForAstBuildCleanupForTest();
   assert.ok(!db.coverage.get(root)?.retiredStorageRoots?.includes(stale));
   for (const { deletions, rows } of db.collections) {
     assert.deepEqual(deletions, [{ root: stale, ids: ['stale'] }]);
     assert.deepEqual(rows.get(live), ['published']);
     assert.deepEqual(rows.get(foreign), ['foreign']);
+  }
+});
+
+test('startup retires every interrupted build while row deletion stays in one background queue', async (t) => {
+  const db = fakeMongo(t);
+  const roots = ['/repo/recovery-first', '/repo/recovery-second'];
+  const retired = roots.map((root) => {
+    const storageRoot = generatedRoot(root);
+    db.coverage.set(root, {
+      ...coverageFor(root),
+      buildingStorageRoot: storageRoot,
+    });
+    for (const { rows } of db.collections) rows.set(storageRoot, ['partial']);
+    return storageRoot;
+  });
+  const releaseDelete = gate();
+  const deleting: string[] = [];
+  db.faults.beforeDelete = async (storageRoot) => {
+    deleting.push(storageRoot);
+    await releaseDelete.wait;
+  };
+
+  let recovered = false;
+  const recovery = recoverAstBuilds().finally(() => {
+    recovered = true;
+  });
+  const settledRecovery = Promise.allSettled([recovery]);
+  try {
+    await waitForTestCondition(() => recovered && deleting.length > 0, {
+      description: 'startup retirement to finish with a deletion still blocked',
+    });
+    await recovery;
+    assert.deepEqual(deleting, [retired[0]]);
+    for (const [index, root] of roots.entries()) {
+      const state = db.coverage.get(root);
+      assert.equal(state?.buildingStorageRoot, undefined);
+      assert.equal(state?.rebuildRequired, true);
+      assert.deepEqual(state?.retiredStorageRoots, [retired[index]]);
+    }
+  } finally {
+    releaseDelete.open();
+    await settledRecovery;
+    await waitForAstBuildCleanupForTest();
+  }
+
+  assert.deepEqual(deleting, [
+    ...Array<string>(4).fill(retired[0]),
+    ...Array<string>(4).fill(retired[1]),
+  ]);
+  for (const root of roots) {
+    assert.deepEqual(db.coverage.get(root)?.retiredStorageRoots, []);
+  }
+  for (const { rows } of db.collections) {
+    assert.ok(retired.every((key) => rows.get(key)?.length === 0));
   }
 });
 

@@ -368,3 +368,20 @@ test('deleteStaleAstSymbolsByRootFiles batches stale deletes and mismatched hash
     restoreReadyState();
   }
 });
+
+test('AST reference upserts have a file and start position index', () => {
+  const indexes: ReturnType<mongoose.Schema['indexes']> =
+    AstReferenceModel.schema.indexes();
+  const index = indexes.find(
+    ([, options]) => options.name === 'ast_reference_file_position',
+  );
+
+  assert.ok(index);
+  assert.deepEqual(Object.entries(index[0]), [
+    ['root', 1],
+    ['relPath', 1],
+    ['fileHash', 1],
+    ['range.start.line', 1],
+    ['range.start.column', 1],
+  ]);
+});

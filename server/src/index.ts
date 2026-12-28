@@ -51,6 +51,7 @@ import {
   stopAgentsMcpServer,
 } from './mcpAgents/server.js';
 import { startWebMcpServer, stopWebMcpServer } from './mcpWeb/server.js';
+import { recoverAstBuilds } from './mongo/astBuild.js';
 import {
   connectMongo,
   disconnectMongo,
@@ -462,6 +463,12 @@ const start = async () => {
     ),
   });
   if (isMongoConnected()) {
+    // Retire abandoned private storage before replay so row deletion can finish in the background.
+    try {
+      await recoverAstBuilds();
+    } catch {
+      baseLogger.warn('AST rebuild startup cleanup deferred');
+    }
     await recoverIngestQueueForStartup();
     const { repos } = await listIngestedRepositories();
     await initializeFlowDefinitionCatalogs(

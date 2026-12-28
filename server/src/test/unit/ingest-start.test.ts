@@ -203,7 +203,10 @@ const setupIngestChromaMocks = () => {
   mock.method(
     IngestFileModel,
     'bulkWrite',
-    mock.fn(async () => ({})),
+    mock.fn(async (operations: unknown[]) => ({
+      matchedCount: 0,
+      upsertedCount: operations.length,
+    })),
   );
   mock.method(
     IngestFileModel,

@@ -27,6 +27,7 @@ import {
 } from '../../ingest/ingestJob.js';
 import { release } from '../../ingest/lock.js';
 import { query, resetStore } from '../../logStore.js';
+import { AstCoverageModel } from '../../mongo/astCoverage.js';
 import { IngestFileModel } from '../../mongo/ingestFile.js';
 import { createIngestCancelRouter } from '../../routes/ingestCancel.js';
 import { resolveConfiguredTestTimeoutMs } from '../support/testTimeouts.js';
@@ -763,6 +764,9 @@ test('cancelled delta no-op reembed does not regress back to embedding after the
         readyState: number;
       }
     ).readyState = 1;
+    test.mock.method(AstCoverageModel, 'findOne', () => ({
+      lean: () => ({ exec: async () => null }),
+    }));
     const fileHash = await hashFile(path.join(root, 'docs/notes.txt'));
     test.mock.method(IngestFileModel, 'find', () => ({
       select: () => ({

@@ -10,29 +10,21 @@ import { parseAstSource } from '../ast/parser.js';
 import { append as appendLog } from '../logStore.js';
 import { baseLogger } from '../logger.js';
 import {
+  abandonAstBuild,
+  beginAstBuild,
+  needsAstRebuild,
+  publishAstBuild,
+} from '../mongo/astBuild.js';
+import {
   clearIngestFilesByRoot,
-  deleteStaleAstEdgesByRootFiles,
-  deleteStaleAstModuleImportsByRootFiles,
-  deleteStaleAstReferencesByRootFiles,
-  deleteStaleAstSymbolsByRootFiles,
   deleteIngestFilesByRelPaths,
   listIngestFilesByRoot,
-  upsertAstCoverage,
-  upsertAstEdges,
-  upsertAstModuleImports,
-  upsertAstReferences,
-  upsertAstSymbols,
   upsertIngestFiles,
-} from '../mongo/repo.js';
-import type {
-  AstEdgeRecord,
-  AstModuleImportRecord,
-  AstReferenceRecord,
-  AstSymbolRecord,
 } from '../mongo/repo.js';
 import { isNodeTestExecutionFrame } from '../test/support/processEnvIsolation.js';
 import { getScopedEnvValue } from '../test/support/testEnvOverrideScope.js';
 import { broadcastIngestUpdate } from '../ws/server.js';
+import { createAstBatchWriter } from './astBatchWriter.js';
 import {
   clearLockedModel,
   collectionIsEmpty,
@@ -225,6 +217,11 @@ const queueRequestIdsByRunId = new Map<string, string>();
 const cancelledRuns = new Set<string>();
 const activeDispatchers = new Map<string, { cancel: () => void }>();
 const finalizationBarriers = new Map<string, Promise<void>>();
+const astBuildAbandoners = new Map<string, () => Promise<void>>();
+const cancellationTasks = new Map<
+  string,
+  ReturnType<typeof performRunCancellation>
+>();
 const queueCleanupFinalizers = new Map<string, Promise<boolean>>();
 const queueCleanupRetryTimers = new Map<
   string,
@@ -1455,6 +1452,37 @@ async function processRun(runId: string, input: IngestJobInput) {
   const status = jobs.get(runId);
   if (!status) return;
   jobInputs.set(runId, input);
+  let pendingAstBuild: { root: string; storageRoot: string } | null = null;
+  let pendingAstCleanup: Promise<void> | undefined;
+
+  const abandonPendingAstBuild = async () => {
+    if (!pendingAstBuild) return pendingAstCleanup;
+    const { root, storageRoot } = pendingAstBuild;
+    pendingAstBuild = null;
+    pendingAstCleanup = abandonAstBuild(root, storageRoot).catch(() => {
+      // The durable build marker lets startup or the next ingest retry cleanup.
+      logWarning('AST rebuild cleanup deferred', { runId, root });
+    });
+    await pendingAstCleanup;
+    astBuildAbandoners.delete(runId);
+  };
+
+  const withRunBarrier = async <T>(step: () => Promise<T>) => {
+    const stepPromise = Promise.resolve().then(step);
+    const barrier = stepPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    finalizationBarriers.set(runId, barrier);
+    try {
+      return await stepPromise;
+    } finally {
+      if (finalizationBarriers.get(runId) === barrier) {
+        finalizationBarriers.delete(runId);
+      }
+    }
+  };
+
   try {
     const ingestedAtMs = Date.now();
     const {
@@ -1556,6 +1584,7 @@ async function processRun(runId: string, input: IngestJobInput) {
       | Awaited<ReturnType<typeof listIngestFilesByRoot>>
       | undefined;
     let discoveredWithHashes: DiscoveredFileHash[] | null = null;
+    let astRebuildPending = false;
 
     if (operation === 'reembed') {
       previousIndex = await listIngestFilesByRoot(root);
@@ -1566,6 +1595,17 @@ async function processRun(runId: string, input: IngestJobInput) {
           mode: deltaMode,
         });
       } else {
+        if (
+          !dryRun &&
+          !cancelledRuns.has(runId) &&
+          mongoose.connection.readyState === 1
+        ) {
+          astRebuildPending = await needsAstRebuild(root).catch(() => {
+            throw new Error(
+              'Could not check whether an AST rebuild is pending',
+            );
+          });
+        }
         discoveredWithHashes = await Promise.all(
           files.map(async (file) => ({
             absPath: file.absPath,
@@ -1576,7 +1616,12 @@ async function processRun(runId: string, input: IngestJobInput) {
           })),
         );
 
-        if (previousIndex.length === 0) {
+        // A committed deletion of every file can leave an empty index while its AST
+        // rebuild is still pending. Retry that empty AST without re-embedding.
+        if (
+          previousIndex.length === 0 &&
+          !(astRebuildPending && files.length === 0)
+        ) {
           deltaMode = 'legacy_upgrade';
           logLifecycle('info', '0000020 ingest delta mode decided', {
             root,
@@ -1616,8 +1661,6 @@ async function processRun(runId: string, input: IngestJobInput) {
             isAstSupported,
           })
         : null;
-    const shouldSkipAstForDelta =
-      deltaAstMode?.mode === 'ast_skip_non_ast_delta';
     const shouldRebuildAstForDelta = deltaAstMode?.mode === 'ast_full_rebuild';
     const shouldEarlyReturnDeltaNoOp =
       operation === 'reembed' && deltaMode === 'delta' && deltaWorkCount === 0;
@@ -1626,7 +1669,8 @@ async function processRun(runId: string, input: IngestJobInput) {
       logLifecycle('info', 'DEV-0000054:delta_ast_mode_selected', {
         runId,
         root,
-        mode: deltaAstMode.mode,
+        mode: astRebuildPending ? 'ast_full_rebuild' : deltaAstMode.mode,
+        astRebuildPending,
         astRelevantDeltaCount: deltaAstMode.astRelevantDeltaCount,
         deltaAdded: deltaPlan?.added.length ?? 0,
         deltaChanged: deltaPlan?.changed.length ?? 0,
@@ -1695,45 +1739,14 @@ async function processRun(runId: string, input: IngestJobInput) {
         supportedExtensions: Array.from(astSupportedExtensions).sort(),
       });
     }
-    const astSymbols: AstSymbolRecord[] = [];
-    const astEdges: AstEdgeRecord[] = [];
-    const astReferences: AstReferenceRecord[] = [];
-    const astModuleImports: AstModuleImportRecord[] = [];
-    const successfulAstFiles: Array<{ relPath: string; fileHash: string }> = [];
     let astGrammarFailureLogged = false;
-    const shouldRunAstIndexing = !(
-      operation === 'reembed' &&
-      deltaMode === 'delta' &&
-      shouldSkipAstForDelta
-    );
-    const shouldReplaceAstByPrune =
-      operation === 'start' ||
-      (operation === 'reembed' &&
-        (deltaMode !== 'delta' || shouldRebuildAstForDelta));
-    const deltaSkipMessage = shouldEarlyReturnDeltaNoOp
-      ? `No changes detected for ${root}`
-      : undefined;
-    let finalSkipMessage = deltaSkipMessage;
+    const shouldRunAstIndexing =
+      deltaMode !== 'delta' || shouldRebuildAstForDelta || astRebuildPending;
 
     const counts = { files: workFiles.length, chunks: 0, embedded: 0 };
     const fileTotal = workFiles.length;
     const startedAt = Date.now();
     let lastFileRelPath: string | undefined;
-    setStatusAndPublish(runId, {
-      ...status,
-      state: 'embedding',
-      counts,
-      ast: astCounts,
-      message:
-        operation === 'reembed' && deltaMode === 'delta'
-          ? `Embedding ${workFiles.length} changed/new files`
-          : `Embedding ${workFiles.length} files`,
-      currentFile: undefined,
-      fileIndex: 0,
-      fileTotal,
-      percent: 0,
-      etaMs: undefined,
-    });
 
     let vectors: Collection | null = null;
     let roots: Collection | null = null;
@@ -1793,13 +1806,6 @@ async function processRun(runId: string, input: IngestJobInput) {
       documentsBatch.length = 0;
       embeddingsBatch.length = 0;
       metadatasBatch.length = 0;
-    };
-
-    const clearAstBatches = () => {
-      astSymbols.length = 0;
-      astEdges.length = 0;
-      astReferences.length = 0;
-      astModuleImports.length = 0;
     };
 
     const flushBatch = async () => {
@@ -1879,6 +1885,28 @@ async function processRun(runId: string, input: IngestJobInput) {
 
     const shouldFencePersistence = () =>
       cancelledRuns.has(runId) || cancelCleanupStarted;
+
+    const publishPendingAstBuild = async () => {
+      if (!pendingAstBuild) return true;
+      const published = await publishAstBuild(
+        root,
+        pendingAstBuild.storageRoot,
+        { root, ...astCounts, lastIndexedAt: new Date() },
+        shouldFencePersistence,
+      ).catch(() => {
+        throw new Error('Could not publish the staged AST index');
+      });
+      if (!published) return false;
+      pendingAstBuild = null;
+      astBuildAbandoners.delete(runId);
+      logLifecycle('info', 'DEV-0000032:T5:ast-index-complete', {
+        event: 'DEV-0000032:T5:ast-index-complete',
+        runId,
+        root,
+        ...astCounts,
+      });
+      return true;
+    };
 
     const ensureNonReplayableBarrierBeforeFinalization = async () => {
       await persistQueueNonReplayableBarrier(runId);
@@ -2001,34 +2029,17 @@ async function processRun(runId: string, input: IngestJobInput) {
         attachAstMetadata(rootMetadata);
         if (description) rootMetadata.description = description;
 
-        const writeRootMetadata = async () => {
-          const writeStarted = Promise.resolve().then(async () => {
-            if (cancelledRuns.has(runId) || cancelCleanupStarted) {
-              return false;
-            }
-            await ensureNonReplayableBarrierBeforeFinalization();
-            await rootCollection.add({
-              ids: [runId],
-              embeddings: [Array(rootEmbeddingDim).fill(0)],
-              metadatas: [rootMetadata],
-            });
-            return true;
+        const publishedRootMetadata = await withRunBarrier(async () => {
+          if (shouldFencePersistence()) return false;
+          await ensureNonReplayableBarrierBeforeFinalization();
+          if (shouldFencePersistence()) return false;
+          await rootCollection.add({
+            ids: [runId],
+            embeddings: [Array(rootEmbeddingDim).fill(0)],
+            metadatas: [rootMetadata],
           });
-          const barrier = writeStarted.then(
-            () => undefined,
-            () => undefined,
-          );
-          finalizationBarriers.set(runId, barrier);
-          try {
-            return await writeStarted;
-          } finally {
-            if (finalizationBarriers.get(runId) === barrier) {
-              finalizationBarriers.delete(runId);
-            }
-          }
-        };
-
-        const publishedRootMetadata = await writeRootMetadata();
+          return true;
+        });
         if (!publishedRootMetadata) {
           return;
         }
@@ -2051,64 +2062,48 @@ async function processRun(runId: string, input: IngestJobInput) {
         });
       }
 
-      const publishedTerminalStatus = await (async () => {
-        const publishStarted = Promise.resolve().then(async () => {
-          if (beforeTerminalStatusPublishHook) {
-            await beforeTerminalStatusPublishHook(runId);
-          }
-          if (cancelledRuns.has(runId) || cancelCleanupStarted) {
-            return false;
-          }
-          await ensureNonReplayableBarrierBeforeFinalization();
-          setStatusAndPublish(
+      await withRunBarrier(async () => {
+        if (beforeTerminalStatusPublishHook) {
+          await beforeTerminalStatusPublishHook(runId);
+        }
+        if (shouldFencePersistence()) return;
+        await ensureNonReplayableBarrierBeforeFinalization();
+        if (
+          shouldFencePersistence() ||
+          (pendingAstBuild && !(await publishPendingAstBuild()))
+        )
+          return;
+        setStatusAndPublish(
+          runId,
+          {
             runId,
-            {
-              runId,
-              state: 'completed',
-              counts,
-              ast: astCounts,
-              message,
-              lastError: null,
-              error: null,
-              fileIndex: 0,
-              fileTotal: 0,
-              percent: 100,
-              etaMs: 0,
-            },
-            { publishQueueTerminal: false },
-          );
-          logLifecycle('info', 'ingest completed', {
-            runId,
-            operation,
-            path: startPath,
-            root,
-            model: embeddingModel,
-            embeddingProvider,
-            embeddingModel,
-            name,
-            description,
             state: 'completed',
             counts,
-          });
-          return true;
-        });
-        const barrier = publishStarted.then(
-          () => undefined,
-          () => undefined,
+            ast: astCounts,
+            message,
+            lastError: null,
+            error: null,
+            fileIndex: 0,
+            fileTotal: 0,
+            percent: 100,
+            etaMs: 0,
+          },
+          { publishQueueTerminal: false },
         );
-        finalizationBarriers.set(runId, barrier);
-        try {
-          return await publishStarted;
-        } finally {
-          if (finalizationBarriers.get(runId) === barrier) {
-            finalizationBarriers.delete(runId);
-          }
-        }
-      })();
-
-      if (!publishedTerminalStatus) {
-        return;
-      }
+        logLifecycle('info', 'ingest completed', {
+          runId,
+          operation,
+          path: startPath,
+          root,
+          model: embeddingModel,
+          embeddingProvider,
+          embeddingModel,
+          name,
+          description,
+          state: 'completed',
+          counts,
+        });
+      });
     }
 
     if (operation === 'reembed') {
@@ -2117,13 +2112,33 @@ async function processRun(runId: string, input: IngestJobInput) {
       });
     }
 
+    if (shouldRunAstIndexing) {
+      // A private build can be replayed after a crash. Wait for writes before
+      // cancelling, but leave the queue replay barrier for durable finalization.
+      const staged = await withRunBarrier(async () => {
+        if (shouldFencePersistence()) return false;
+        let stagingComplete = false;
+        try {
+          stagingComplete = await stageAstIndex();
+          return stagingComplete;
+        } finally {
+          if (!stagingComplete || shouldFencePersistence()) {
+            await abandonPendingAstBuild();
+          }
+        }
+      });
+      if (!staged || shouldFencePersistence()) return;
+    }
+
     if (shouldEarlyReturnDeltaNoOp) {
-      logLifecycle('info', '0000020 ingest delta no-op skipped', { root });
-      logLifecycle(
-        'info',
-        `[DEV-0000038][T6] REEMBED_NO_CHANGE_EARLY_RETURN sourceId=${root} runId=${runId}`,
-        { sourceId: root, runId },
-      );
+      if (!astRebuildPending) {
+        logLifecycle('info', '0000020 ingest delta no-op skipped', { root });
+        logLifecycle(
+          'info',
+          `[DEV-0000038][T6] REEMBED_NO_CHANGE_EARLY_RETURN sourceId=${root} runId=${runId}`,
+          { sourceId: root, runId },
+        );
+      }
       if (cancelledRuns.has(runId)) {
         return;
       }
@@ -2131,7 +2146,9 @@ async function processRun(runId: string, input: IngestJobInput) {
       const counts = { files: 0, chunks: 0, embedded: 0 };
       await completeReembedFastPathWithFence({
         counts,
-        message: `No changes detected for ${root}`,
+        message: astRebuildPending
+          ? `Rebuilt AST index for ${root}`
+          : `No changes detected for ${root}`,
         allowCollectionBootstrapFailure: true,
       });
       return;
@@ -2197,6 +2214,23 @@ async function processRun(runId: string, input: IngestJobInput) {
         }
       }
     }
+
+    if (shouldFencePersistence()) return;
+    setStatusAndPublish(runId, {
+      ...status,
+      state: 'embedding',
+      counts,
+      ast: astCounts,
+      message:
+        operation === 'reembed' && deltaMode === 'delta'
+          ? `Embedding ${workFiles.length} changed/new files`
+          : `Embedding ${workFiles.length} files`,
+      currentFile: undefined,
+      fileIndex: 0,
+      fileTotal,
+      percent: 0,
+      etaMs: undefined,
+    });
 
     const {
       vectors: bootstrappedVectors,
@@ -2307,27 +2341,6 @@ async function processRun(runId: string, input: IngestJobInput) {
       activeDispatchers.set(runId, dispatcher);
     }
 
-    if (shouldRunAstIndexing && !astWritesEnabled && !dryRun) {
-      logWarning('AST indexing skipped; MongoDB is unavailable', {
-        root,
-        reason: 'mongo_disconnected',
-      });
-    }
-
-    if (shouldRunAstIndexing && astCounts.skippedFileCount > 0) {
-      logWarning('AST indexing skipped for unsupported language files', {
-        root,
-        skippedFileCount: astCounts.skippedFileCount,
-        skippedExtensions: Array.from(astSkippedExtensions).sort(),
-        examplePaths: astSkippedExamples,
-        reason: 'unsupported_language',
-      });
-    }
-
-    if (operation === 'reembed' && deltaMode === 'delta' && deltaPlan) {
-      finalSkipMessage = undefined;
-    }
-
     const handleCancellation = async (
       fileIndex: number,
       currentFile: string,
@@ -2338,7 +2351,6 @@ async function processRun(runId: string, input: IngestJobInput) {
       activeDispatchers.delete(runId);
       clearPendingPersistenceState();
       await persistChain;
-      clearAstBatches();
       setStatusAndPublish(runId, {
         runId,
         state: 'cancelled',
@@ -2406,27 +2418,27 @@ async function processRun(runId: string, input: IngestJobInput) {
       return true;
     };
 
-    const withFinalizationBarrier = async <T>(step: () => Promise<T>) => {
-      await ensureNonReplayableBarrierBeforeFinalization();
-      const stepPromise = step();
-      const barrier = stepPromise.then(
-        () => undefined,
-        () => undefined,
-      );
-      finalizationBarriers.set(runId, barrier);
-      try {
-        return await stepPromise;
-      } finally {
-        if (finalizationBarriers.get(runId) === barrier) {
-          finalizationBarriers.delete(runId);
-        }
-      }
-    };
+    const withFinalizationBarrier = <T>(step: () => Promise<T>) =>
+      withRunBarrier(async () => {
+        await ensureNonReplayableBarrierBeforeFinalization();
+        return step();
+      });
 
     const runFinalizationStep = async (step: () => Promise<unknown>) => {
       await withFinalizationBarrier(step);
       return handleCancellation(fileTotal, lastFileRelPath ?? root);
     };
+
+    const runFileIndexFinalizationStep = (
+      step: () => Promise<{ ok: true } | null>,
+    ) =>
+      runFinalizationStep(async () => {
+        if (!(await step()) && pendingAstBuild) {
+          throw new Error(
+            'MongoDB became unavailable while saving the ingest file index',
+          );
+        }
+      });
 
     const runFinalizationStepWithResult = async <T>(step: () => Promise<T>) => {
       const result = await withFinalizationBarrier(step);
@@ -2442,9 +2454,12 @@ async function processRun(runId: string, input: IngestJobInput) {
         if (beforeTerminalStatusPublishHook) {
           await beforeTerminalStatusPublishHook(runId);
         }
-        if (cancelledRuns.has(runId) || cancelCleanupStarted) {
+        if (shouldFencePersistence()) {
           return false;
         }
+        // Cancellation waits for this barrier. Once the atomic AST publication
+        // succeeds it must observe a completed run and leave its data intact.
+        if (pendingAstBuild && !(await publishPendingAstBuild())) return false;
         setStatusAndPublish(
           runId,
           {
@@ -2453,9 +2468,7 @@ async function processRun(runId: string, input: IngestJobInput) {
             counts,
             ast: astCounts,
             message:
-              resultState === 'skipped'
-                ? (finalSkipMessage ?? 'No changes detected')
-                : 'Completed',
+              resultState === 'skipped' ? 'No changes detected' : 'Completed',
             lastError: null,
             error: null,
             currentFile: lastFileRelPath,
@@ -2490,39 +2503,130 @@ async function processRun(runId: string, input: IngestJobInput) {
       }
     };
 
-    if (shouldRunAstIndexing) {
-      for (const [idx, file] of files.entries()) {
-        const fileIndex = idx + 1;
-        if (await handleCancellation(fileIndex, file.relPath)) {
-          return;
-        }
+    async function stageAstIndex() {
+      if (!astWritesEnabled && !dryRun) {
+        logWarning('AST indexing skipped; MongoDB is unavailable', {
+          root,
+          reason: 'mongo_disconnected',
+        });
+      }
+      if (astCounts.skippedFileCount > 0) {
+        logWarning('AST indexing skipped for unsupported language files', {
+          root,
+          skippedFileCount: astCounts.skippedFileCount,
+          skippedExtensions: Array.from(astSkippedExtensions).sort(),
+          examplePaths: astSkippedExamples,
+          reason: 'unsupported_language',
+        });
+      }
+
+      const stageStartedAt = Date.now();
+      let lastProgressAt = stageStartedAt;
+      let parsedFiles = 0;
+      let currentFile: string | undefined;
+      let batchesWritten = 0;
+      let batchPreparationMs = 0;
+      let batchWriteMs = 0;
+      let filePreparationMs = 0;
+      const writtenRecords = {
+        symbols: 0,
+        edges: 0,
+        references: 0,
+        imports: 0,
+      };
+      const reportProgress = (force = false, stagingComplete = false) => {
+        if (shouldFencePersistence()) return;
+        const now = Date.now();
+        if (!force && now - lastProgressAt < 2000) return;
+        lastProgressAt = now;
+        const totalFiles = astCounts.supportedFileCount;
+        const { heapUsed, rss } = process.memoryUsage();
+        logLifecycle('info', 'AST rebuild progress', {
+          runId,
+          root,
+          parsedFiles,
+          totalFiles,
+          failedFiles: astCounts.failedFileCount,
+          elapsedMs: now - stageStartedAt,
+          filePreparationMs,
+          batchPreparationMs,
+          batchWriteMs,
+          heapUsedBytes: heapUsed,
+          rssBytes: rss,
+          batchesWritten,
+          writtenRecords: { ...writtenRecords },
+          stagingComplete,
+        });
+        setStatusAndPublish(runId, {
+          runId,
+          state: 'scanning',
+          counts,
+          ast: { ...astCounts },
+          message: `Building AST index (${parsedFiles}/${totalFiles} files)`,
+          currentFile,
+          fileIndex: parsedFiles,
+          fileTotal: totalFiles,
+          percent:
+            totalFiles > 0 ? Math.round((parsedFiles / totalFiles) * 100) : 0,
+        });
+      };
+
+      reportProgress(true);
+      let writer: ReturnType<typeof createAstBatchWriter> | null = null;
+      if (astWritesEnabled) {
+        const storageRoot = await beginAstBuild(root, runId).catch(() => {
+          throw new Error('Could not begin a private AST rebuild');
+        });
+        pendingAstBuild = { root, storageRoot };
+        astBuildAbandoners.set(runId, abandonPendingAstBuild);
+        writer = createAstBatchWriter({
+          storageRoot,
+          isCancelled: shouldFencePersistence,
+          onBatchWritten: ({
+            type,
+            operationCount,
+            preparationMs,
+            bulkWriteMs,
+          }) => {
+            batchesWritten += 1;
+            batchPreparationMs += preparationMs;
+            batchWriteMs += bulkWriteMs;
+            writtenRecords[type] += operationCount;
+            reportProgress();
+          },
+        });
+      }
+
+      for (const file of files) {
+        if (shouldFencePersistence()) return false;
 
         const astExt = file.ext ?? path.extname(file.relPath).slice(1);
         if (!isAstSupported(astExt)) {
           continue;
         }
 
+        const fileStartedAt = Date.now();
+        currentFile = file.relPath;
         const text = await fs.readFile(file.absPath, 'utf8');
         const fileHash =
           discoveredHashByRelPath.get(file.relPath) ??
           (await hashFile(file.absPath));
+        if (shouldFencePersistence()) return false;
         fileHashesByRelPath.set(file.relPath, fileHash);
 
+        // The real root determines symbol IDs. The private storage root is used
+        // only by the writer so the published AST retains the same identities.
         const astResult = await parseAstSource({
           root,
           text,
           relPath: file.relPath,
           fileHash,
         });
+        filePreparationMs += Date.now() - fileStartedAt;
+        if (shouldFencePersistence()) return false;
+        parsedFiles += 1;
         if (astResult.status === 'ok') {
-          astSymbols.push(...astResult.symbols);
-          astEdges.push(...astResult.edges);
-          astReferences.push(...astResult.references);
-          astModuleImports.push(...astResult.imports);
-          successfulAstFiles.push({
-            relPath: file.relPath,
-            fileHash,
-          });
+          if (writer && !(await writer.add(astResult))) return false;
         } else {
           astCounts.failedFileCount += 1;
           if (astFailedExamples.length < 5) {
@@ -2542,15 +2646,19 @@ async function processRun(runId: string, input: IngestJobInput) {
             });
           }
         }
+        reportProgress();
       }
-    }
 
-    if (shouldRunAstIndexing && astCounts.failedFileCount > 0) {
-      logWarning('AST indexing failed for file(s)', {
-        root,
-        failedFileCount: astCounts.failedFileCount,
-        exampleFailures: astFailedExamples,
-      });
+      if (writer && !(await writer.flush())) return false;
+      if (astCounts.failedFileCount > 0) {
+        logWarning('AST indexing failed for file(s)', {
+          root,
+          failedFileCount: astCounts.failedFileCount,
+          exampleFailures: astFailedExamples,
+        });
+      }
+      reportProgress(true, true);
+      return !shouldFencePersistence();
     }
 
     for (const [idx, file] of workFiles.entries()) {
@@ -2788,11 +2896,13 @@ async function processRun(runId: string, input: IngestJobInput) {
     }
 
     if (!dryRun && operation === 'start') {
-      if (await runFinalizationStep(() => clearIngestFilesByRoot(root))) {
+      if (
+        await runFileIndexFinalizationStep(() => clearIngestFilesByRoot(root))
+      ) {
         return;
       }
       if (
-        await runFinalizationStep(() =>
+        await runFileIndexFinalizationStep(() =>
           upsertIngestFiles({
             root,
             files: files
@@ -2812,11 +2922,13 @@ async function processRun(runId: string, input: IngestJobInput) {
 
     if (!dryRun && operation === 'reembed') {
       if (deltaMode === 'legacy_upgrade') {
-        if (await runFinalizationStep(() => clearIngestFilesByRoot(root))) {
+        if (
+          await runFileIndexFinalizationStep(() => clearIngestFilesByRoot(root))
+        ) {
           return;
         }
         if (
-          await runFinalizationStep(() =>
+          await runFileIndexFinalizationStep(() =>
             upsertIngestFiles({
               root,
               files:
@@ -2831,7 +2943,7 @@ async function processRun(runId: string, input: IngestJobInput) {
         }
       } else if (deltaMode === 'delta' && deltaPlan) {
         if (
-          await runFinalizationStep(() =>
+          await runFileIndexFinalizationStep(() =>
             upsertIngestFiles({
               root,
               files: [...deltaPlan.added, ...deltaPlan.changed].map((file) => ({
@@ -2844,7 +2956,7 @@ async function processRun(runId: string, input: IngestJobInput) {
           return;
         }
         if (
-          await runFinalizationStep(() =>
+          await runFileIndexFinalizationStep(() =>
             deleteIngestFilesByRelPaths({
               root,
               relPaths: deltaPlan.deleted.map((file) => file.relPath),
@@ -2856,101 +2968,9 @@ async function processRun(runId: string, input: IngestJobInput) {
       }
     }
 
-    if (astWritesEnabled && shouldRunAstIndexing) {
-      const currentAstFiles = successfulAstFiles;
-      if (
-        await runFinalizationStep(() =>
-          upsertAstSymbols({ root, symbols: astSymbols }),
-        )
-      ) {
-        return;
-      }
-      if (
-        await runFinalizationStep(() =>
-          upsertAstEdges({ root, edges: astEdges }),
-        )
-      ) {
-        return;
-      }
-      if (
-        await runFinalizationStep(() =>
-          upsertAstReferences({ root, references: astReferences }),
-        )
-      ) {
-        return;
-      }
-      if (
-        await runFinalizationStep(() =>
-          upsertAstModuleImports({ root, modules: astModuleImports }),
-        )
-      ) {
-        return;
-      }
-      if (
-        await runFinalizationStep(() =>
-          upsertAstCoverage({
-            root,
-            coverage: {
-              root,
-              ...astCounts,
-              lastIndexedAt: new Date(),
-            },
-          }),
-        )
-      ) {
-        return;
-      }
-      if (shouldReplaceAstByPrune) {
-        if (
-          await runFinalizationStep(() =>
-            deleteStaleAstSymbolsByRootFiles({
-              root,
-              files: currentAstFiles,
-            }),
-          )
-        ) {
-          return;
-        }
-        if (
-          await runFinalizationStep(() =>
-            deleteStaleAstEdgesByRootFiles({
-              root,
-              files: currentAstFiles,
-            }),
-          )
-        ) {
-          return;
-        }
-        if (
-          await runFinalizationStep(() =>
-            deleteStaleAstReferencesByRootFiles({
-              root,
-              files: currentAstFiles,
-            }),
-          )
-        ) {
-          return;
-        }
-        if (
-          await runFinalizationStep(() =>
-            deleteStaleAstModuleImportsByRootFiles({
-              root,
-              files: currentAstFiles,
-            }),
-          )
-        ) {
-          return;
-        }
-      }
-      logLifecycle('info', 'DEV-0000032:T5:ast-index-complete', {
-        event: 'DEV-0000032:T5:ast-index-complete',
-        root,
-        ...astCounts,
-      });
-    }
-
     await publishTerminalStatus();
   } catch (err) {
+    if (cancelledRuns.has(runId)) return;
     const mappedError = mapIngestError(err);
     const errorMessage = mappedError.message;
     const currentStatus = jobs.get(runId);
@@ -3007,6 +3027,12 @@ async function processRun(runId: string, input: IngestJobInput) {
     });
   } finally {
     activeDispatchers.delete(runId);
+    await abandonPendingAstBuild();
+    if (pendingAstCleanup) {
+      // The API may still be cleaning vectors after the worker has stopped staging.
+      // Keep queue ownership until that cleanup settles so the next run cannot race it.
+      await cancellationTasks.get(runId)?.catch(() => undefined);
+    }
     await persistQueueTerminalBarrier(runId);
     const queueCleanupCompleted =
       jobs.get(runId)?.state === 'cleanup-blocked'
@@ -3758,6 +3784,8 @@ export function __resetIngestJobsForTest() {
   cancelledRuns.clear();
   activeDispatchers.clear();
   finalizationBarriers.clear();
+  astBuildAbandoners.clear();
+  cancellationTasks.clear();
   queueNonReplayableBarrierPersistedRuns.clear();
   queueCleanupFinalizers.clear();
   blockedCleanupStatusSnapshots.clear();
@@ -3814,13 +3842,26 @@ export function __setJobInputForTest(
   jobInputs.set(runId, input);
 }
 
-export async function cancelRun(runId: string) {
+export function cancelRun(runId: string) {
+  const existing = cancellationTasks.get(runId);
+  if (existing) return existing;
+  const task = performRunCancellation(runId);
+  cancellationTasks.set(runId, task);
+  const releaseCancellation = () => cancellationTasks.delete(runId);
+  void task.then(releaseCancellation, releaseCancellation);
+  return task;
+}
+
+async function performRunCancellation(runId: string) {
   cancelledRuns.add(runId);
   activeDispatchers.get(runId)?.cancel();
   const finalizationBarrier = finalizationBarriers.get(runId);
   if (finalizationBarrier) {
     await finalizationBarrier;
   }
+  // Keep the ingest lock until any private AST attempt stops using its storage root.
+  const abandonAst = astBuildAbandoners.get(runId);
+  if (abandonAst) await abandonAst();
   const status = jobs.get(runId);
   const input = jobInputs.get(runId);
   const root = input?.root;

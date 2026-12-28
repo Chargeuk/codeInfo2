@@ -41,6 +41,7 @@ import type {
 } from '../../ingest/requestQueue.js';
 import type { ListReposResult, RepoEntry } from '../../lmstudio/toolService.js';
 import { query, resetStore } from '../../logStore.js';
+import { AstCoverageModel } from '../../mongo/astCoverage.js';
 import { IngestFileModel } from '../../mongo/ingestFile.js';
 import { createIngestReembedRouter } from '../../routes/ingestReembed.js';
 import { INGEST_QUEUE_STARTUP_MONGO_UNAVAILABLE_MESSAGE } from '../../startup/ingestQueueStartup.js';
@@ -154,6 +155,9 @@ test.beforeEach(() => {
 beforeEach(() => {
   mock.restoreAll();
   mock.reset();
+  mock.method(AstCoverageModel, 'findOne', () => ({
+    lean: () => ({ exec: async () => null }),
+  }));
   __resetIngestJobsForTest();
   __resetIngestQueueAvailabilityForTest();
   __resetAstParserLogStateForTest();
@@ -275,7 +279,11 @@ function mockPersistedIngestFiles(
         persistedRows.set(relPath, fileHash);
       }
     }
-    return { acknowledged: true } as never;
+    return {
+      acknowledged: true,
+      matchedCount: 0,
+      upsertedCount: operations.length,
+    } as never;
   });
   return { persistedRows, deleteBatches };
 }
@@ -346,7 +354,10 @@ const setupIngestChromaMocks = (options?: {
   mock.method(
     IngestFileModel,
     'bulkWrite',
-    mock.fn(async () => ({})),
+    mock.fn(async (operations: unknown[]) => ({
+      matchedCount: 0,
+      upsertedCount: operations.length,
+    })),
   );
   mock.method(
     IngestFileModel,

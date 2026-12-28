@@ -315,7 +315,15 @@ test('completion and halt decisions preserve failure handling flags', () => {
     assert.equal(decision.breakOnFailure, false);
   }
   assert.equal(halt.haltFlow, true);
+  const normalization = flow.steps[5];
+  const initialDraft = flow.steps[6].then?.[1] as Step;
+  for (const step of [normalization, initialDraft]) {
+    assert.notEqual(step.continueOnFailure, true, step.label);
+  }
+  assert.match(textOf(normalization), /stop before research, proposal or implementation/u);
+  assert.match(textOf(initialDraft), /stop the initial planning path before assessment, save or implementation/u);
   for (const step of all.filter((item) => item.type === 'llm')) {
+    if (step === normalization || step === initialDraft) continue;
     assert.equal(step.continueOnFailure, true, step.label);
   }
 });
@@ -441,4 +449,22 @@ test('human edit policy applies to readers and publication without authorship-on
   assert.match(publication, /stage all tracked changes and all untracked files Git does not ignore/u);
   assert.match(publication, /every distinct additional repository/u);
   assert.match(publication, /Do not add eligibility checks or gates/u);
+});
+
+test('initial draft and independent review use distinct fresh research conversations', () => {
+  const stages = flow.steps[6].then as Step[];
+  const acceptance = textOf(flow.steps[5]);
+  assert.match(acceptance, /Before Step 7 research or proposal/u);
+  assert.match(acceptance, /human component of mixed obligations/u);
+  assert.match(acceptance, /Do not change Jira/u);
+  const draft = textOf(stages[1]);
+  assert.match(draft, /NEW read-only research_agent_max/u);
+  assert.match(draft, /no conversationId/u);
+  assert.match(draft, /verified Step 7\.1 evidence/u);
+  assert.match(draft, /FULL unsaved initial plan draft/u);
+  assert.match(draft, /separate fresh research_agent_max conversation/u);
+  assert.match(textOf(stages[2]), /same persistent research main conversation/u);
+  const review = textOf(stages[4]);
+  assert.match(review, /NEW CLEAN research_agent_max/u);
+  assert.match(review, /never the drafter’s conversationId/u);
 });

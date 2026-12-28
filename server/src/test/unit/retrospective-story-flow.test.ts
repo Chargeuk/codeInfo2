@@ -220,7 +220,11 @@ test('tasking uses separate inventory, creation, final task, check, and repair p
       'do not copy its generic instruction to record implementation blockers',
     ),
   );
-  assert.ok(finalTask.includes('Append exactly one dedicated'));
+  assert.match(finalTask, /When applicable agent-executable validation remains, append exactly one dedicated/u);
+  assert.match(finalTask, /no executable validation or agent-run browser proof, do not add a zero-executable final task/u);
+  assert.match(finalTask, /record excluded proof as checkbox-free prose\/coverage limitation/u);
+  assert.match(finalTask, /without a check or pass/u);
+  assert.match(finalTask, /Preserve applicable `manual_testing_agent` browser proof and normal final-task requirements whenever executable validation remains/u);
   assert.ok(check.includes('Do not edit, commit, or push'));
   assert.ok(repair.includes('Repair concrete omissions and contradictions'));
   assert.ok(repair.includes('plan_status.py'));

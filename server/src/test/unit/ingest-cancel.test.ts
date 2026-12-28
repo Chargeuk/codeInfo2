@@ -8,6 +8,7 @@ import { ChromaClient } from 'chromadb';
 import express from 'express';
 import mongoose from 'mongoose';
 import request from 'supertest';
+import { __setParseAstSourceForTest } from '../../ast/parser.js';
 import { resetCollectionsForTests } from '../../ingest/chromaClient.js';
 import { createEmbeddingDispatcher } from '../../ingest/embeddingDispatcher.js';
 import { hashFile } from '../../ingest/hashing.js';
@@ -22,6 +23,7 @@ import {
   __waitForIngestRuntimeIdleForTest,
   cancelRun,
   getStatus,
+  pumpIngestQueue,
   setIngestDeps,
   startIngest,
 } from '../../ingest/ingestJob.js';
@@ -287,6 +289,107 @@ function buildDeps(options: {
     getEmbedCalls: () => embedCalls,
   };
 }
+test('queued ingest cancellation during discovery persists its canonical root once', async () => {
+  const { vectors, roots } = setupChromaMocks();
+  const { root, cleanup } = await createTempRepo({
+    'a.ts': 'export const a = 1;\n',
+  });
+  const discoveryStarted = createDeferred<void>();
+  const releaseDiscovery = createDeferred<void>();
+  const events: string[] = [];
+  const requestId = 'cancel-during-discovery';
+  const filePath = path.join(root, 'a.ts');
+  const originalStat = fs.stat;
+  const previousWorkdir = process.env.CODEINFO_CODEX_WORKDIR;
+  let promoted = false;
+  let parseCalls = 0;
+  test.mock.method(fs, 'stat', async (target: string) => {
+    if (target === filePath) {
+      discoveryStarted.resolve();
+      await releaseDiscovery.promise;
+    }
+    return originalStat(target);
+  });
+  __setParseAstSourceForTest(async () => {
+    parseCalls += 1;
+    return {
+      status: 'failed',
+      language: 'typescript',
+      error: 'unexpected parse',
+    };
+  });
+  const deps = buildDeps({
+    embedPromiseFactory: async () => ({ embedding: [0.1, 0.2, 0.3] }),
+  });
+  setIngestDeps(deps);
+  setScopedTestEnvValue('CODEINFO_CODEX_WORKDIR', root);
+  __setQueueRuntimeOpsForTest({
+    findOldestCleanupBlockedQueueRequest: async () => null,
+    promoteOldestWaitingQueueRequest: async (runId) => {
+      if (promoted) return null;
+      promoted = true;
+      return {
+        _id: { toString: () => requestId },
+        canonicalTargetPath: root,
+        operation: 'start',
+        queueState: 'running',
+        requestPayload: { path: root, name: 'repo', model: 'embed-1' },
+        runId,
+      };
+    },
+    markQueueRequestNonReplayable: async () => {
+      events.push('non-replayable');
+      return null;
+    },
+    markQueueRequestTerminalPublished: async () => {
+      events.push('terminal');
+      return null;
+    },
+    deleteQueueRequestById: async (id) => {
+      events.push(`delete:${id}`);
+      return null;
+    },
+  });
+  try {
+    const { runId } = await pumpIngestQueue();
+    assert.ok(runId);
+    const runFinished = __waitForIngestRuntimeIdleForTest();
+    const first = await Promise.race([
+      discoveryStarted.promise.then(() => 'discovery'),
+      runFinished.then(() => 'finished'),
+    ]);
+    assert.equal(first, 'discovery', getStatus(runId)?.lastError ?? undefined);
+    assert.equal(getStatus(runId)?.state, 'scanning');
+    await cancelRun(runId);
+    assert.equal(getStatus(runId)?.state, 'cancelled');
+    releaseDiscovery.resolve();
+    await runFinished;
+
+    assert.equal(getStatus(runId)?.state, 'cancelled');
+    assert.equal(roots.addCalls.length, 1);
+    assert.deepEqual(roots.addCalls[0]?.ids, [runId]);
+    assert.equal(roots.addCalls[0]?.metadatas[0]?.root, root);
+    assert.equal(roots.addCalls[0]?.metadatas[0]?.state, 'cancelled');
+    assert.equal(parseCalls, 0);
+    assert.equal(deps.getEmbedCalls(), 0);
+    assert.equal(vectors.addCalls.length, 0);
+    assert.deepEqual(events, [
+      'non-replayable',
+      'terminal',
+      `delete:${requestId}`,
+    ]);
+  } finally {
+    releaseDiscovery.resolve();
+    await __waitForIngestRuntimeIdleForTest();
+    __setParseAstSourceForTest();
+    if (previousWorkdir === undefined) {
+      clearScopedTestEnvValue('CODEINFO_CODEX_WORKDIR');
+    } else {
+      setScopedTestEnvValue('CODEINFO_CODEX_WORKDIR', previousWorkdir);
+    }
+    await cleanup();
+  }
+});
 test('ingest-cancel catch path logs retryable failures as warn', async () => {
   const response = await request(
     buildApp({
@@ -749,6 +852,7 @@ test('late cancel on delta no-op reembed does not overwrite terminal state back 
 });
 test('cancelled delta no-op reembed does not regress back to embedding after the worker resumes', async () => {
   setupChromaMocks();
+  const previousIndexStarted = createDeferred<void>();
   const previousIndexGate = createDeferred<void>();
   const { root, cleanup } = await createTempRepo({
     'docs/notes.txt': 'alpha beta gamma\n',
@@ -772,6 +876,7 @@ test('cancelled delta no-op reembed does not regress back to embedding after the
       select: () => ({
         lean: () => ({
           exec: async () => {
+            previousIndexStarted.resolve();
             await previousIndexGate.promise;
             return [{ root, relPath: 'docs/notes.txt', fileHash }];
           },
@@ -789,7 +894,16 @@ test('cancelled delta no-op reembed does not regress back to embedding after the
         embedPromiseFactory: async () => ({ embedding: [0.1, 0.2, 0.3] }),
       }),
     );
-    await waitForStatus(runId, (status) => status?.state === 'scanning');
+    const runFinished = __waitForIngestRuntimeIdleForTest();
+    const first = await Promise.race([
+      previousIndexStarted.promise.then(() => 'reading index'),
+      runFinished.then(() => 'finished'),
+    ]);
+    assert.equal(
+      first,
+      'reading index',
+      getStatus(runId)?.lastError ?? undefined,
+    );
     await cancelRun(runId);
     assert.equal(getStatus(runId)?.state, 'cancelled');
     previousIndexGate.resolve();

@@ -815,6 +815,21 @@ function resolveQueuedReembedExecutionPath(input: IngestJobInput): string {
   });
 }
 
+function resolveQueuedRunTarget(input: IngestJobInput) {
+  const reembed = input.operation === 'reembed';
+  const executionPath = reembed
+    ? resolveQueuedReembedExecutionPath(input)
+    : validateQueueableRepositoryRootPath(input.path);
+  const root = validateQueueableRepositoryRootPath(
+    input.canonicalTargetPath ?? input.path,
+    {
+      fieldName: 'canonicalTargetPath',
+      ...(reembed ? { allowedRoot: null } : {}),
+    },
+  );
+  return { root, executionPath };
+}
+
 function releaseRunOwnership(runId: string) {
   queueRequestIdsByRunId.delete(runId);
   queueNonReplayableBarrierPersistedRuns.delete(runId);
@@ -1451,7 +1466,6 @@ async function getLatestRootSelection(
 async function processRun(runId: string, input: IngestJobInput) {
   const status = jobs.get(runId);
   if (!status) return;
-  jobInputs.set(runId, input);
   let pendingAstBuild: { root: string; storageRoot: string } | null = null;
   let pendingAstCleanup: Promise<void> | undefined;
 
@@ -1484,6 +1498,7 @@ async function processRun(runId: string, input: IngestJobInput) {
   };
 
   try {
+    if (cancelledRuns.has(runId)) return;
     const ingestedAtMs = Date.now();
     const {
       path: startPath,
@@ -1494,17 +1509,15 @@ async function processRun(runId: string, input: IngestJobInput) {
       operation: op,
     } = input;
     const operation = op ?? 'start';
-    const isQueueManagedStart =
-      operation === 'start' && queueRequestIdsByRunId.has(runId);
-    const isQueueManagedReembed =
-      operation === 'reembed' && queueRequestIdsByRunId.has(runId);
-    const validatedReembedPath = isQueueManagedReembed
-      ? resolveQueuedReembedExecutionPath(input)
+    const queuedTarget = queueRequestIdsByRunId.has(runId)
+      ? resolveQueuedRunTarget(input)
       : null;
-    const validatedStartPath = isQueueManagedStart
-      ? validateQueueableRepositoryRootPath(startPath)
-      : startPath;
-    const executionRootPath = validatedReembedPath ?? validatedStartPath;
+    const executionRootPath = queuedTarget?.executionPath ?? startPath;
+    // The cancel endpoint needs the validated canonical root even while discovery runs.
+    jobInputs.set(
+      runId,
+      queuedTarget ? { ...input, root: queuedTarget.root } : input,
+    );
     const requestedSelection = resolveValidatedInputSelection(input);
     const embeddingProvider = requestedSelection.providerId;
     const embeddingModel = requestedSelection.modelKey;
@@ -1513,6 +1526,7 @@ async function processRun(runId: string, input: IngestJobInput) {
         selection: requestedSelection,
       });
     }
+    if (cancelledRuns.has(runId)) return;
     logLifecycle('info', 'ingest start', {
       runId,
       operation,
@@ -1533,7 +1547,8 @@ async function processRun(runId: string, input: IngestJobInput) {
       executionRootPath,
       ingestConfig,
     );
-    const root = canonicalTargetPath ?? discoveredRoot;
+    if (cancelledRuns.has(runId)) return;
+    const root = queuedTarget?.root ?? canonicalTargetPath ?? discoveredRoot;
     jobInputs.set(runId, { ...input, root });
     let latestRootSelection: LatestRootSelection | null = null;
     if (operation === 'reembed') {
@@ -3028,9 +3043,9 @@ async function processRun(runId: string, input: IngestJobInput) {
   } finally {
     activeDispatchers.delete(runId);
     await abandonPendingAstBuild();
-    if (pendingAstCleanup) {
-      // The API may still be cleaning vectors after the worker has stopped staging.
-      // Keep queue ownership until that cleanup settles so the next run cannot race it.
+    if (cancelledRuns.has(runId)) {
+      // The cancel endpoint owns cleanup when the worker exits early. It must
+      // persist the cancelled root before this worker can release the queue.
       await cancellationTasks.get(runId)?.catch(() => undefined);
     }
     await persistQueueTerminalBarrier(runId);
@@ -3063,7 +3078,9 @@ function startManagedRun(params: {
   });
   jobInputs.set(params.runId, {
     ...params.input,
-    root: params.input.canonicalTargetPath ?? params.input.path,
+    ...(params.queueRequestId
+      ? {}
+      : { root: params.input.canonicalTargetPath ?? params.input.path }),
   });
   if (params.queueRequestId) {
     queueRequestIdsByRunId.set(params.runId, params.queueRequestId);
@@ -3864,7 +3881,6 @@ async function performRunCancellation(runId: string) {
   if (abandonAst) await abandonAst();
   const status = jobs.get(runId);
   const input = jobInputs.get(runId);
-  const root = input?.root;
   const selected =
     input?.model && input.model.length > 0
       ? resolveInputSelection(input)
@@ -3877,6 +3893,16 @@ async function performRunCancellation(runId: string) {
   if (status?.state === 'completed' || status?.state === 'error') {
     cancelledRuns.delete(runId);
     return { cleanupState: 'complete', found: true } as const;
+  }
+
+  let root = input?.root;
+  if (!root && input && queueRequestIdsByRunId.has(runId)) {
+    try {
+      root = resolveQueuedRunTarget(input).root;
+    } catch {
+      // A queued record can be cancelled before the worker validates its path.
+      // An invalid target has no verified root for Chroma cleanup.
+    }
   }
 
   if (root) {

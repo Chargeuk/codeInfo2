@@ -60,6 +60,16 @@ const astReferenceSchema = new Schema<AstReference>(
 astReferenceSchema.index({ root: 1, symbolId: 1 });
 astReferenceSchema.index({ root: 1, name: 1, kind: 1 });
 astReferenceSchema.index({ root: 1, relPath: 1, fileHash: 1 });
+astReferenceSchema.index(
+  {
+    root: 1,
+    relPath: 1,
+    fileHash: 1,
+    'range.start.line': 1,
+    'range.start.column': 1,
+  },
+  { name: 'ast_reference_file_position' },
+);
 
 export const AstReferenceModel: Model<AstReference> =
   models.AstReference ||

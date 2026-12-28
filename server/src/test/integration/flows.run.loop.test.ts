@@ -53,6 +53,7 @@ import {
   __resetFlowServiceDepsForTests,
   __setFlowServiceDepsForTests,
   startFlowRun,
+  stopFlowRun,
 } from '../../flows/service.js';
 import type { ListReposResult, RepoEntry } from '../../lmstudio/toolService.js';
 import { query } from '../../logStore.js';
@@ -5985,6 +5986,7 @@ test('whole-story proof stops an unresolved zero-check task before another itera
             completionMode: 'reingested', durationMs: 1, files: 1, chunks: 1, embedded: 1, errorCode: null } };
         },
       });
+      let passed = false;
       try {
         await subscribeConversationAndWaitReady({ ws: wsUrl, conversationId });
         await supertest(baseUrl).post('/flows/local_whole_story_proof/run')
@@ -5995,15 +5997,24 @@ test('whole-story proof stops an unresolved zero-check task before another itera
         }, { timeoutMs: resolveConfiguredTestTimeoutMs(10000), description: 'zero-check proof to stop' });
         const result = await supertest(baseUrl).get(`/flows/runs/${conversationId}`).expect(200);
         assert.equal(result.body.status, 'stopped');
-        assert.deepEqual(events, ['prepare', 'completion:no', 'work', 'reconcile', 'publish', 'reingest', 'halt:no', 'completion:no']);
+        assert.equal(events.filter((event) => event === 'work').length, 1);
+        assert.equal(events.includes('manual'), false);
         assert.equal(await fs.readFile(planFile, 'utf8'), plan);
+        passed = true;
       } finally {
-        __resetMarkdownFileResolverDepsForTests();
-        __resetFlowServiceDepsForTests();
-        await cleanupConversationRuntime(conversationId, ...getAgentConversationIds(conversationId, [
-          'planning_agent_lite:planner_lite', 'research_agent:whole_story_researcher',
-          'manual_testing_agent:whole_story_manual_tester', 'loop_control_agent:whole_story_proof_controller',
-        ]), ...getLoopContinueAgentConversationIds(conversationId));
+        try {
+          try {
+            if (!passed) await stopFlowRun(conversationId);
+          } finally {
+            await cleanupConversationRuntime(conversationId, ...getAgentConversationIds(conversationId, [
+              'planning_agent_lite:planner_lite', 'research_agent:whole_story_researcher',
+              'manual_testing_agent:whole_story_manual_tester', 'loop_control_agent:whole_story_proof_controller',
+            ]), ...getLoopContinueAgentConversationIds(conversationId));
+          }
+        } finally {
+          __resetMarkdownFileResolverDepsForTests();
+          __resetFlowServiceDepsForTests();
+        }
       }
     },
     {

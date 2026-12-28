@@ -252,8 +252,12 @@ test('retrospective identity changes preserve the receipt and clear only verifie
       /later normal implementation flow may select a task with the unchanged helper/u,
     ],
     [
-      'final task remains TODO with open checks',
-      /preserve the final task as `__to_do__` with all checks open/u,
+      'applicable final task remains TODO with open checks',
+      /preserve an applicable final task as `__to_do__` with all checks open/u,
+    ],
+    [
+      'no final task when executable proof does not remain',
+      /do not create one when no executable agent validation or agent-run browser proof remains/u,
     ],
     [
       'receipt cannot be rewritten',

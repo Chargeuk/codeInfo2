@@ -153,7 +153,7 @@ test('lite tasker is available in both supported agent catalogs', () => {
   assert.match(config, /^\[mcp_servers\.code_info\]$/mu);
 });
 
-test('retrospective prompts preserve an open full-validation task and best-effort push', () => {
+test('retrospective prompts preserve applicable final validation and best-effort push', () => {
   const finalTask = read(
     'codeinfo_markdown/retrospective_story/tasking/03-final-validation.md',
   );
@@ -177,7 +177,7 @@ test('retrospective prompts preserve an open full-validation task and best-effor
   ]) {
     assert.ok(finalTask.includes(required), required);
   }
-  assert.ok(audit.includes('final task is the only open task'));
+  assert.match(audit, /no final task/iu);
   assert.ok(publish.includes('git diff --cached --check'));
   assert.ok(publish.includes('remove any `- **BLOCKER**` line'));
   // Final publication inherits the normal push command from shared/early
@@ -228,6 +228,11 @@ test('tasking uses separate inventory, creation, final task, check, and repair p
   assert.ok(check.includes('Do not edit, commit, or push'));
   assert.ok(repair.includes('Repair concrete omissions and contradictions'));
   assert.ok(repair.includes('plan_status.py'));
+  for (const prompt of [repair, read('codeinfo_markdown/retrospective_story/10-audit.md')]) {
+    assert.match(prompt, /(?:no|without|not (?:require|create))[^.\n]*final task|final task[^.\n]*(?:not required|may be absent|no .*remain)/iu);
+    assert.match(prompt, /agent[- ]executable|executable agent validation/iu);
+    assert.match(prompt, /browser proof/iu);
+  }
 });
 
 test('acceptance and audit passes enforce test coverage and code-quality criteria', () => {

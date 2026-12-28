@@ -3,11 +3,11 @@ model = "gpt-6.2-sol"
 model_reasoning_effort = "high"
 approval_policy = "never"
 sandbox_mode    = "danger-full-access"
-web_search_mode = "live"
 personality = "friendly"
+web_search = "live"
 
 [features]
-view_image_tool = true
+view_image = true
 
 [mcp_servers]
 [mcp_servers.context7]

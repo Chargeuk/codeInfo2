@@ -23,12 +23,18 @@ async function withTempConfig(
 }
 
 test('writes file-store setting when missing', async () => {
-  await withTempConfig('model = "gpt-6-luna"\n', async (configPath) => {
-    const result = await ensureCodexAuthFileStore(configPath);
-    const updated = await fs.readFile(configPath, 'utf8');
-    assert.match(updated, /cli_auth_credentials_store\s*=\s*"file"/);
-    assert.equal(result.changed, true);
-  });
+  await withTempConfig(
+    'model = "gpt-6-luna"\n[features]\nview_image = false\n',
+    async (configPath) => {
+      const result = await ensureCodexAuthFileStore(configPath);
+      const updated = await fs.readFile(configPath, 'utf8');
+      assert.match(
+        updated,
+        /^cli_auth_credentials_store = "file"\n\[features\]/mu,
+      );
+      assert.equal(result.changed, true);
+    },
+  );
 });
 
 test('leaves existing file-store setting unchanged', async () => {

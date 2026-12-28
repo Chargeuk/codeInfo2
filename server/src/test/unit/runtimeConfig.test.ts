@@ -236,20 +236,26 @@ describe('copilot runtime env wiring', () => {
   });
 });
 describe('runtimeConfig normalization', () => {
-  it('normalizes legacy features.view_image_tool to tools.view_image', () => {
+  it('normalizes legacy features.view_image_tool to features.view_image', () => {
     const normalized = normalizeRuntimeConfig({
       features: { view_image_tool: true, keep_this: true },
     });
-    assert.deepEqual(normalized.tools, { view_image: true });
-    assert.deepEqual(normalized.features, { keep_this: true });
+    assert.equal(normalized.tools, undefined);
+    assert.deepEqual(normalized.features, {
+      keep_this: true,
+      view_image: true,
+    });
   });
   it('preserves mixed-shape tools entries while restoring view_image from the legacy alias', () => {
     const normalized = normalizeRuntimeConfig({
       features: { view_image_tool: true, keep_this: true },
       tools: { web_search: false },
     });
-    assert.deepEqual(normalized.tools, { web_search: false, view_image: true });
-    assert.deepEqual(normalized.features, { keep_this: true });
+    assert.deepEqual(normalized.tools, { web_search: false });
+    assert.deepEqual(normalized.features, {
+      keep_this: true,
+      view_image: true,
+    });
   });
   it('normalizes legacy web_search aliases to canonical web_search', () => {
     const normalized = normalizeRuntimeConfig({
@@ -261,11 +267,16 @@ describe('runtimeConfig normalization', () => {
   it('keeps canonical keys when aliases conflict', () => {
     const normalized = normalizeRuntimeConfig({
       web_search: 'cached',
-      features: { web_search_request: true, view_image_tool: false },
+      features: {
+        web_search_request: true,
+        view_image_tool: true,
+        view_image: false,
+      },
       tools: { view_image: true },
     });
     assert.equal(normalized.web_search, 'cached');
-    assert.deepEqual(normalized.tools, { view_image: true });
+    assert.equal(normalized.tools, undefined);
+    assert.deepEqual(normalized.features, { view_image: false });
     assert.equal(
       (normalized.features as Record<string, unknown>)?.view_image_tool,
       undefined,
@@ -275,6 +286,38 @@ describe('runtimeConfig normalization', () => {
       undefined,
     );
   });
+  it('normalizes the old tools output and preserves explicit false', () => {
+    const normalized = normalizeRuntimeConfig({
+      tools: { view_image: false, web_search: false },
+      features: { view_image_tool: true },
+    });
+    assert.deepEqual(normalized.tools, { web_search: false });
+    assert.deepEqual(normalized.features, { view_image: false });
+  });
+
+  it('accepts legacy network input and keeps existing workspace sandbox options', () => {
+    const { config, warnings } = validateRuntimeConfig({
+      network_access_enabled: false,
+      sandbox_workspace_write: { writable_roots: ['/data'] },
+    });
+    assert.deepEqual(
+      { ...(config.sandbox_workspace_write as object) },
+      {
+        network_access: false,
+        writable_roots: ['/data'],
+      },
+    );
+    assert.equal(config.network_access_enabled, undefined);
+    assert.deepEqual(warnings, []);
+    const canonical = normalizeRuntimeConfig({
+      network_access_enabled: true,
+      sandbox_workspace_write: { network_access: false },
+    });
+    assert.deepEqual(canonical.sandbox_workspace_write, {
+      network_access: false,
+    });
+  });
+
   it('preserves malformed legacy alias values so validation can reject them later', () => {
     const normalized = normalizeRuntimeConfig({
       web_search: 'cached',
@@ -477,7 +520,6 @@ describe('runtimeConfig bootstrap', () => {
           'sandbox_mode = "danger-full-access"',
           'network_access_enabled = true',
           'web_search_mode = "live"',
-          'web_search = "live"',
           '',
         ].join('\n'),
         'utf8',
@@ -498,8 +540,14 @@ describe('runtimeConfig bootstrap', () => {
   });
   for (const provider of ['codex', 'copilot'] as const) {
     it(`${provider} seeds and upgrades generated chat agent access with resolved endpoint and timeout`, async () => {
-      const providerHome = await fs.mkdtemp(path.join(os.tmpdir(), 'chat-agents-config-'));
-      const params = { provider, codexHome: providerHome, copilotHome: providerHome };
+      const providerHome = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'chat-agents-config-'),
+      );
+      const params = {
+        provider,
+        codexHome: providerHome,
+        copilotHome: providerHome,
+      };
       setScopedTestEnvValue('CODEINFO_AGENTS_MCP_PORT', '7512');
       try {
         const seeded = await ensureProviderChatConfigBootstrapped(params);
@@ -514,47 +562,77 @@ describe('runtimeConfig bootstrap', () => {
         const upgraded = await ensureProviderChatConfigBootstrapped(params);
         assert.equal(upgraded.branch, 'existing_augmented');
         const resolved = await resolveChatRuntimeConfig(params);
-        const servers = resolved.config.mcp_servers as Record<string, Record<string, unknown>>;
+        const servers = resolved.config.mcp_servers as Record<
+          string,
+          Record<string, unknown>
+        >;
         assert.deepEqual(servers.codeinfo_agents.args, [
-          '-y', 'mcp-remote', 'http://localhost:7512/mcp', '--allow-http',
+          '-y',
+          'mcp-remote',
+          'http://localhost:7512/mcp',
+          '--allow-http',
         ]);
         assert.equal(servers.codeinfo_agents.tool_timeout_sec, 86400);
         if (provider === 'copilot') {
           const copilot = buildCopilotMcpServers(resolved.config);
           assert.deepEqual(copilot?.codeinfo_agents, {
-            type: 'stdio', command: 'npx',
-            args: ['-y', 'mcp-remote', 'http://localhost:7512/mcp', '--allow-http'],
-            tools: ['*'], timeout: 86400000,
+            type: 'stdio',
+            command: 'npx',
+            args: [
+              '-y',
+              'mcp-remote',
+              'http://localhost:7512/mcp',
+              '--allow-http',
+            ],
+            tools: ['*'],
+            timeout: 86400000,
           });
         }
         const unchanged = await ensureProviderChatConfigBootstrapped(params);
         assert.equal(unchanged.branch, 'existing_noop');
         const raw = await fs.readFile(seeded.chatConfigPath, 'utf8');
-        assert.equal(raw.match(/\[mcp_servers\.codeinfo_agents\]/gu)?.length, 1);
+        assert.equal(
+          raw.match(/\[mcp_servers\.codeinfo_agents\]/gu)?.length,
+          1,
+        );
       } finally {
         await fs.rm(providerHome, { recursive: true, force: true });
       }
     });
     it(`${provider} preserves explicit launcher settings and supplies missing runtime defaults without rewriting customized files`, async () => {
-      const providerHome = await fs.mkdtemp(path.join(os.tmpdir(), 'chat-agents-explicit-'));
-      const params = { provider, codexHome: providerHome, copilotHome: providerHome };
+      const providerHome = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'chat-agents-explicit-'),
+      );
+      const params = {
+        provider,
+        codexHome: providerHome,
+        copilotHome: providerHome,
+      };
       setScopedTestEnvValue('CODEINFO_AGENTS_MCP_PORT', '7812');
       try {
         const seeded = await ensureProviderChatConfigBootstrapped(params);
         const original = await fs.readFile(seeded.chatConfigPath, 'utf8');
-        const explicit = original.replace(
-          'http://localhost:${CODEINFO_AGENTS_MCP_PORT}/mcp',
-          'https://agents.example.test/mcp',
-        ).replace(
-          'tool_timeout_sec = 86400',
-          `tool_timeout_sec = 123\n${provider === 'codex' ? 'enabled = false' : 'tools = []'}`,
-        );
+        const explicit = original
+          .replace(
+            'http://localhost:${CODEINFO_AGENTS_MCP_PORT}/mcp',
+            'https://agents.example.test/mcp',
+          )
+          .replace(
+            'tool_timeout_sec = 86400',
+            `tool_timeout_sec = 123\n${provider === 'codex' ? 'enabled = false' : 'tools = []'}`,
+          );
         await fs.writeFile(seeded.chatConfigPath, explicit, 'utf8');
         await ensureProviderChatConfigBootstrapped(params);
         const explicitResolved = await resolveChatRuntimeConfig(params);
-        const explicitServers = explicitResolved.config.mcp_servers as Record<string, Record<string, unknown>>;
+        const explicitServers = explicitResolved.config.mcp_servers as Record<
+          string,
+          Record<string, unknown>
+        >;
         assert.deepEqual(explicitServers.codeinfo_agents.args, [
-          '-y', 'mcp-remote', 'https://agents.example.test/mcp', '--allow-http',
+          '-y',
+          'mcp-remote',
+          'https://agents.example.test/mcp',
+          '--allow-http',
         ]);
         assert.equal(explicitServers.codeinfo_agents.tool_timeout_sec, 123);
         if (provider === 'codex') {
@@ -564,7 +642,10 @@ describe('runtimeConfig bootstrap', () => {
           assert.deepEqual(converted?.codeinfo_agents.tools, []);
           assert.equal(converted?.codeinfo_agents.timeout, 123000);
         }
-        assert.equal(await fs.readFile(seeded.chatConfigPath, 'utf8'), explicit);
+        assert.equal(
+          await fs.readFile(seeded.chatConfigPath, 'utf8'),
+          explicit,
+        );
         for (const custom of [
           'model = "custom-user-model"\n',
           'model = "custom-user-model"\n[mcp_servers.user_docs]\nurl = "https://docs.example.test/mcp"\n',
@@ -572,18 +653,31 @@ describe('runtimeConfig bootstrap', () => {
           await fs.writeFile(seeded.chatConfigPath, custom, 'utf8');
           await ensureProviderChatConfigBootstrapped(params);
           const resolved = await resolveChatRuntimeConfig(params);
-          const servers = resolved.config.mcp_servers as Record<string, Record<string, unknown>>;
+          const servers = resolved.config.mcp_servers as Record<
+            string,
+            Record<string, unknown>
+          >;
           assert.equal(resolved.config.model, 'custom-user-model');
           assert.deepEqual(servers.codeinfo_agents, {
             command: 'npx',
-            args: ['-y', 'mcp-remote', 'http://localhost:7812/mcp', '--allow-http'],
+            args: [
+              '-y',
+              'mcp-remote',
+              'http://localhost:7812/mcp',
+              '--allow-http',
+            ],
             startup_timeout_sec: 60,
             tool_timeout_sec: 86400,
           });
           if (custom.includes('user_docs')) {
-            assert.deepEqual(servers.user_docs, { url: 'https://docs.example.test/mcp' });
+            assert.deepEqual(servers.user_docs, {
+              url: 'https://docs.example.test/mcp',
+            });
           }
-          assert.equal(await fs.readFile(seeded.chatConfigPath, 'utf8'), custom);
+          assert.equal(
+            await fs.readFile(seeded.chatConfigPath, 'utf8'),
+            custom,
+          );
         }
       } finally {
         await fs.rm(providerHome, { recursive: true, force: true });
@@ -591,25 +685,63 @@ describe('runtimeConfig bootstrap', () => {
     });
   }
   it('scopes missing launcher defaults to parent chat and its selected provider', async () => {
-    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'chat-launcher-scope-'));
+    const tempRoot = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'chat-launcher-scope-'),
+    );
     try {
       for (const { surface, provider, override, expectLauncher } of [
-        { surface: 'chat', provider: 'lmstudio', override: 'codex', expectLauncher: false },
-        { surface: 'chat', provider: 'codex', override: 'lmstudio', expectLauncher: true },
-        { surface: 'agent', provider: 'lmstudio', override: 'copilot', expectLauncher: false },
-        { surface: 'agent', provider: 'codex', override: 'copilot', expectLauncher: false },
+        {
+          surface: 'chat',
+          provider: 'lmstudio',
+          override: 'codex',
+          expectLauncher: false,
+        },
+        {
+          surface: 'chat',
+          provider: 'codex',
+          override: 'lmstudio',
+          expectLauncher: true,
+        },
+        {
+          surface: 'agent',
+          provider: 'lmstudio',
+          override: 'copilot',
+          expectLauncher: false,
+        },
+        {
+          surface: 'agent',
+          provider: 'codex',
+          override: 'copilot',
+          expectLauncher: false,
+        },
       ] as const) {
         const providerHome = path.join(tempRoot, `${surface}-${provider}`);
         const runtimeConfigPath = path.join(providerHome, 'config.toml');
         await fs.mkdir(providerHome, { recursive: true });
-        await fs.writeFile(runtimeConfigPath, `model = "custom-model"\ncodeinfo_provider = "${override}"\n`, 'utf8');
+        await fs.writeFile(
+          runtimeConfigPath,
+          `model = "custom-model"\ncodeinfo_provider = "${override}"\n`,
+          'utf8',
+        );
         const resolved = await resolveMergedAndValidatedRuntimeConfig({
-          surface, provider, runtimeConfigPath,
-          codexHome: providerHome, copilotHome: providerHome, lmstudioHome: providerHome,
+          surface,
+          provider,
+          runtimeConfigPath,
+          codexHome: providerHome,
+          copilotHome: providerHome,
+          lmstudioHome: providerHome,
         });
-        const servers = resolved.config.mcp_servers as Record<string, unknown> | undefined;
-        assert.equal(Object.hasOwn(servers ?? {}, 'codeinfo_agents'), expectLauncher);
-        assert.equal(resolved.appMetadata?.codeinfoProvider, surface === 'agent' ? override : undefined);
+        const servers = resolved.config.mcp_servers as
+          | Record<string, unknown>
+          | undefined;
+        assert.equal(
+          Object.hasOwn(servers ?? {}, 'codeinfo_agents'),
+          expectLauncher,
+        );
+        assert.equal(
+          resolved.appMetadata?.codeinfoProvider,
+          surface === 'agent' ? override : undefined,
+        );
       }
     } finally {
       await fs.rm(tempRoot, { recursive: true, force: true });
@@ -624,8 +756,6 @@ describe('runtimeConfig bootstrap', () => {
       'model_reasoning_effort = "high"',
       'approval_policy = "on-request"',
       'sandbox_mode = "danger-full-access"',
-      'network_access_enabled = true',
-      'web_search_mode = "live"',
       'web_search = "live"',
       '',
     ].join('\n');
@@ -665,8 +795,6 @@ describe('runtimeConfig bootstrap', () => {
       'model_reasoning_effort = "high"',
       'approval_policy = "on-request"',
       'sandbox_mode = "danger-full-access"',
-      'network_access_enabled = true',
-      'web_search_mode = "live"',
       'web_search = "live"',
       '',
     ].join('\n');
@@ -675,8 +803,6 @@ describe('runtimeConfig bootstrap', () => {
       'model_reasoning_effort = "medium"',
       'approval_policy = "on-request"',
       'sandbox_mode = "danger-full-access"',
-      'network_access_enabled = true',
-      'web_search_mode = "live"',
       'web_search = "live"',
       '',
     ].join('\n');
@@ -720,8 +846,6 @@ describe('runtimeConfig bootstrap', () => {
       'model_reasoning_effort = "high"',
       'approval_policy = "on-request"',
       'sandbox_mode = "danger-full-access"',
-      'network_access_enabled = true',
-      'web_search_mode = "live"',
       'web_search = "live"',
       '',
     ].join('\n');
@@ -791,7 +915,8 @@ describe('runtimeConfig bootstrap', () => {
             filePath.endsWith('.tmp')
           ) {
             const error = new Error('read-only filesystem') as
-              Error | NodeJS.ErrnoException;
+              | Error
+              | NodeJS.ErrnoException;
             (error as NodeJS.ErrnoException).code = 'EROFS';
             throw error;
           }
@@ -1088,7 +1213,7 @@ describe('runtimeConfig parser', () => {
         required: true,
       });
       assert.equal(parsed?.model, 'gpt-6.1-sol');
-      assert.deepEqual(parsed?.tools, { view_image: true });
+      assert.deepEqual(parsed?.features, { view_image: true });
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }
@@ -1265,10 +1390,10 @@ describe('runtimeConfig merge and validation', () => {
       },
     });
     assert.deepEqual(result.config.tools, {
-      view_image: true,
       unknown_tool_field: { nested: true },
     });
     assert.deepEqual(result.config.features, {
+      view_image: true,
       unknown_feature_flag: true,
     });
     assert.deepEqual(result.config.projects, {
@@ -2052,7 +2177,8 @@ describe('runtimeConfig Context7 overlay', () => {
       );
       await fs.writeFile(chatConfigPath, 'model = "chat-model"\n', 'utf8');
       const resolved = await resolveChatRuntimeConfig({ codexHome });
-      const { codeinfo_agents: launcher, ...inheritedServers } = resolved.config.mcp_servers as Record<string, unknown>;
+      const { codeinfo_agents: launcher, ...inheritedServers } = resolved.config
+        .mcp_servers as Record<string, unknown>;
       assert.ok(launcher);
       assert.deepEqual(inheritedServers, {
         context7: {
@@ -2083,7 +2209,8 @@ describe('runtimeConfig Context7 overlay', () => {
       );
       await fs.writeFile(chatConfigPath, 'model = "chat-model"\n', 'utf8');
       const resolved = await resolveChatRuntimeConfig({ codexHome });
-      const { codeinfo_agents: launcher, ...inheritedServers } = resolved.config.mcp_servers as Record<string, unknown>;
+      const { codeinfo_agents: launcher, ...inheritedServers } = resolved.config
+        .mcp_servers as Record<string, unknown>;
       assert.ok(launcher);
       assert.deepEqual(inheritedServers, {
         context7: {
@@ -2378,6 +2505,38 @@ describe('runtimeConfig deterministic resolver failures', () => {
       await fs.rm(codexHome, { recursive: true, force: true });
     }
   });
+  it('puts the selected model in the Codex runtime home without changing the source config', async () => {
+    const codexHome = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-home-'));
+    const baseConfigPath = path.join(codexHome, 'config.toml');
+    const baseConfig = [
+      '"model" = "base-model"',
+      'approval_policy = "on-request"',
+      '[projects."/data"]',
+      'trust_level = "trusted"',
+      '',
+    ].join('\n');
+    try {
+      await fs.writeFile(baseConfigPath, baseConfig, 'utf8');
+      const materialized = await materializeRepositoryBackedCodexChatHome({
+        conversationId: 'conv:selected-model',
+        codexHome,
+        overrides: { model: 'selected-model' },
+      });
+
+      const config = await readAndNormalizeRuntimeTomlConfig(
+        materialized.baseConfigPath,
+        { required: true },
+      );
+      assert.equal(config?.model, 'selected-model');
+      assert.equal(config?.approval_policy, 'on-request');
+      assert.deepEqual(config?.projects, {
+        '/data': { trust_level: 'trusted' },
+      });
+      assert.equal(await fs.readFile(baseConfigPath, 'utf8'), baseConfig);
+    } finally {
+      await fs.rm(codexHome, { recursive: true, force: true });
+    }
+  });
   it('resolves required MCP placeholders in materialized repository-backed chat configs', async () => {
     setScopedTestEnvValue('CODEINFO_SERVER_PORT', '7410');
     setScopedTestEnvValue('CODEINFO_WEB_MCP_PORT', '7413');
@@ -2477,7 +2636,7 @@ describe('runtimeConfig deterministic resolver failures', () => {
           'args = ["-y", "mcp-remote", "http://localhost:${CODEINFO_WEB_MCP_PORT}/mcp"]',
           'startup_timeout_sec = 60',
           '',
-          '  [tools]',
+          '  [features]',
           'view_image = true',
           '',
         ].join('\r\n'),
@@ -2498,7 +2657,10 @@ describe('runtimeConfig deterministic resolver failures', () => {
         1,
       );
       assert.match(runtimeChatConfig, /http:\/\/localhost:7423\/mcp/u);
-      assert.match(runtimeChatConfig, /[ \t]*\[tools\]\r?\nview_image = true/u);
+      assert.match(
+        runtimeChatConfig,
+        /[ \t]*\[features\]\r?\nview_image = true/u,
+      );
     } finally {
       await fs.rm(codexHome, { recursive: true, force: true });
     }
@@ -2535,7 +2697,7 @@ describe('runtimeConfig deterministic resolver failures', () => {
           'args = ["-y", "mcp-remote", "http://localhost:${CODEINFO_WEB_MCP_PORT}/mcp"]',
           'startup_timeout_sec = 60',
           '',
-          '  [tools]',
+          '  [features]',
           'view_image = true',
           '',
         ].join('\r\n'),
@@ -2553,7 +2715,10 @@ describe('runtimeConfig deterministic resolver failures', () => {
       );
       assert.doesNotMatch(runtimeChatConfig, /\[mcp_servers\.web_tools\]/u);
       assert.match(runtimeChatConfig, /\[mcp_servers\.code_info\]/u);
-      assert.match(runtimeChatConfig, /[ \t]*\[tools\]\r?\nview_image = true/u);
+      assert.match(
+        runtimeChatConfig,
+        /[ \t]*\[features\]\r?\nview_image = true/u,
+      );
     } finally {
       await fs.rm(codexHome, { recursive: true, force: true });
     }
@@ -2919,10 +3084,11 @@ describe('runtimeConfig merged happy paths and T04 logs', () => {
       await fs.writeFile(chatConfigPath, 'model = "chat-model"\n', 'utf8');
       const resolved = await resolveChatRuntimeConfig({ codexHome });
       assert.equal(resolved.config.model, 'chat-model');
-      assert.deepEqual(resolved.config.tools, {
+      assert.deepEqual(resolved.config.features, {
         view_image: true,
       });
-      const { codeinfo_agents: launcher, ...inheritedServers } = resolved.config.mcp_servers as Record<string, unknown>;
+      const { codeinfo_agents: launcher, ...inheritedServers } = resolved.config
+        .mcp_servers as Record<string, unknown>;
       assert.ok(launcher);
       assert.deepEqual(inheritedServers, {
         context7: {
@@ -2965,7 +3131,8 @@ describe('runtimeConfig merged happy paths and T04 logs', () => {
           base_url: 'http://localhost:4000/v1',
         },
       });
-      const { codeinfo_agents: launcher, ...inheritedServers } = resolved.config.mcp_servers as Record<string, unknown>;
+      const { codeinfo_agents: launcher, ...inheritedServers } = resolved.config
+        .mcp_servers as Record<string, unknown>;
       assert.ok(launcher);
       assert.deepEqual(inheritedServers, {
         context7: {
@@ -3009,7 +3176,7 @@ describe('runtimeConfig merged happy paths and T04 logs', () => {
       });
       assert.equal(resolved.config.model, 'agent-model');
       assert.equal(resolved.config.personality, 'base-personality');
-      assert.deepEqual(resolved.config.tools, {
+      assert.deepEqual(resolved.config.features, {
         view_image: true,
       });
       assert.deepEqual(resolved.config.mcp_servers, {
@@ -3223,7 +3390,7 @@ describe('runtimeConfig merged happy paths and T04 logs', () => {
       const resolved = await resolveChatRuntimeConfig({
         codexHome,
       });
-      assert.deepEqual(resolved.config.tools, { view_image: true });
+      assert.deepEqual(resolved.config.features, { view_image: true });
       assert.equal(resolved.config.web_search, 'disabled');
       assert.equal(
         (resolved.config.features as Record<string, unknown> | undefined)
@@ -3421,7 +3588,8 @@ describe('runtimeConfig merged happy paths and T04 logs', () => {
         const filePath = String(args[0]);
         if (filePath.startsWith(`${copilotHome}${path.sep}`)) {
           const error = new Error('copilot home read-only') as
-            Error | NodeJS.ErrnoException;
+            | Error
+            | NodeJS.ErrnoException;
           (error as NodeJS.ErrnoException).code = 'EROFS';
           throw error;
         }

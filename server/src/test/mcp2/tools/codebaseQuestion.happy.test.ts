@@ -2835,7 +2835,7 @@ test('codebase_question keeps inherited base runtime settings in the resolved Co
     assert.equal(runtimeConfig?.model, 'chat-model');
     assert.equal(runtimeConfig?.personality, 'base-personality');
     assert.equal(runtimeConfig?.model_provider, 'base-provider');
-    assert.deepEqual(runtimeConfig?.tools, {
+    assert.deepEqual(runtimeConfig?.features, {
       view_image: true,
     });
     const { agentsMcpUrl } = resolveCodeinfoMcpEndpointContract(

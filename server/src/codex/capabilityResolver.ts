@@ -156,10 +156,9 @@ export const resolveCodexCapabilities = async (
       modelCapability(model, normalizedEfforts, defaultReasoningEffort),
     );
 
-    const networkAccessEnabled = parseNetworkAccessEnv(
-      process.env.Codex_network_access_enabled,
-      warnings,
-    );
+    const networkAccessEnabled =
+      codexDefaults.values.networkAccessEnabled ??
+      parseNetworkAccessEnv(process.env.Codex_network_access_enabled, warnings);
     const defaults: CodexDefaults = {
       sandboxMode: codexDefaults.values.sandboxMode,
       approvalPolicy: codexDefaults.values.approvalPolicy,
@@ -206,10 +205,9 @@ export const resolveCodexCapabilities = async (
     const models = mergedModels.map((model) =>
       modelCapability(model, normalizedFallbackEfforts, fallbackDefault),
     );
-    const networkAccessEnabled = parseNetworkAccessEnv(
-      process.env.Codex_network_access_enabled,
-      warnings,
-    );
+    const networkAccessEnabled =
+      codexDefaults.values.networkAccessEnabled ??
+      parseNetworkAccessEnv(process.env.Codex_network_access_enabled, warnings);
     const defaults: CodexDefaults = {
       sandboxMode: codexDefaults.values.sandboxMode,
       approvalPolicy: codexDefaults.values.approvalPolicy,

@@ -165,7 +165,7 @@ function createUnavailableCopilotLifecycle() {
 const test = (name: string, fn: () => Promise<void> | void) =>
   nodeTest(name, async () => {
     beginScopedTestEnvIsolation({
-      Codex_model_list: 'gpt-6.1-sol,gpt-6-luna,gpt-6-astra',
+      Codex_model_list: 'gpt-6.1-sol,gpt-6-luna,gpt-6.3-astra',
     });
     clearScopedTestEnvValue('CODEX_WORKDIR');
     clearScopedTestEnvValue('CODEINFO_CODEX_WORKDIR');
@@ -1038,17 +1038,24 @@ test('codex stream publishes one terminal event per turn for tool-interleaved no
           item: {
             type: 'mcp_tool_call',
             id: 'call-1',
-            name: 'VectorSearch',
+            server: 'codeinfo',
+            tool: 'VectorSearch',
             arguments: '{"query":"hi"}',
+            status: 'in_progress',
           },
-        } as unknown as ThreadEvent;
+        } as ThreadEvent;
         yield {
           type: 'item.completed',
           item: {
             type: 'mcp_tool_call',
             id: 'call-1',
+            server: 'codeinfo',
+            tool: 'VectorSearch',
+            arguments: '{"query":"hi"}',
+            status: 'completed',
             result: {
-              content: [{ type: 'application/json', json: { ok: true } }],
+              content: [{ type: 'text', text: '{"ok":true}' }],
+              structured_content: { ok: true },
             },
           },
         } as ThreadEvent;
@@ -2118,6 +2125,22 @@ test('repository-backed codex chat keeps the saved thread across a contradictory
     error.code = 'ENOENT';
     throw error;
   });
+  await fs.writeFile(
+    path.join(String(tempCodexHomeForTest), 'chat', 'config.toml'),
+    [
+      'model = "gpt-6-luna"',
+      'sandbox_mode = "danger-full-access"',
+      'approval_policy = "on-request"',
+      'model_reasoning_effort = "high"',
+      'web_search = "live"',
+      '',
+      '[sandbox_workspace_write]',
+      'network_access = true',
+      'writable_roots = ["/data"]',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
   class RepositoryBackedRolloutThread extends MockThread {
     constructor(
       id: string,
@@ -2218,6 +2241,13 @@ test('repository-backed codex chat keeps the saved thread across a contradictory
         conversationId,
         message: 'Reply with only READY.',
         working_folder: workingRepo,
+        agentFlags: {
+          sandboxMode: 'workspace-write',
+          approvalPolicy: 'never',
+          modelReasoningEffort: 'low',
+          networkAccessEnabled: false,
+          webSearchMode: 'disabled',
+        },
       }),
     )
     .expect(202);
@@ -2233,11 +2263,18 @@ test('repository-backed codex chat keeps the saved thread across a contradictory
     lastCapturedCodexOptions?.env?.CODEX_HOME ?? '',
   );
   assert.notEqual(firstRuntimeHome, tempCodexHomeForTest);
-  assert.equal(
-    (lastCapturedCodexOptions?.config as Record<string, unknown> | undefined)
-      ?.model,
-    undefined,
-  );
+  const sdkConfig = lastCapturedCodexOptions?.config;
+  assert.equal(sdkConfig?.model, undefined);
+  assert.equal(sdkConfig?.sandbox_mode, 'workspace-write');
+  assert.equal(sdkConfig?.approval_policy, 'never');
+  assert.equal(sdkConfig?.model_reasoning_effort, 'low');
+  assert.equal(sdkConfig?.web_search, 'disabled');
+  assert.deepEqual(sdkConfig?.sandbox_workspace_write, {
+    network_access: false,
+    writable_roots: ['/data'],
+  });
+  assert.equal(mockCodex.lastStartOptions?.sandboxMode, undefined);
+  assert.equal(mockCodex.lastStartOptions?.networkAccessEnabled, undefined);
   const runtimeChatConfig = await fs.readFile(
     path.join(firstRuntimeHome, 'chat', 'config.toml'),
     'utf8',

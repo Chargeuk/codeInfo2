@@ -26,10 +26,10 @@ model_reasoning_effort = "high"
 approval_policy = "never"
 sandbox_mode    = "danger-full-access"
 personality = "pragmatic"
+web_search = "live"
 
 [features]
-web_search_request = true
-view_image_tool = true
+view_image = true
 
 [mcp_servers]
 [mcp_servers.context7]
@@ -114,9 +114,8 @@ export function getCodexAuthPath(): string {
 const authStoreKey = 'cli_auth_credentials_store';
 const authStoreValue = 'file';
 const authStoreLine = `${authStoreKey} = "${authStoreValue}"`;
-const authStoreRegex = new RegExp(
-  `${authStoreKey}\\s*=\\s*["']?([^"'\\n]+)["']?`,
-);
+const authStoreRegex =
+  /^([ \t]*(?:"cli_auth_credentials_store"|'cli_auth_credentials_store'|cli_auth_credentials_store)[ \t]*=[ \t]*)("[^"\r\n]*"|'[^'\r\n]*')/mu;
 
 const CODEINFO_OPENAI_ENDPOINT_PROVIDER_NAME = 'codeinfo_openai_endpoint';
 
@@ -322,23 +321,29 @@ export async function ensureCodexAuthFileStore(configPath: string): Promise<{
     throw new Error('codex config persistence unavailable');
   }
 
-  let changed = false;
-  const match = contents.match(authStoreRegex);
-  if (match) {
-    const value = match[1]?.trim();
-    if (value !== authStoreValue) {
-      contents = contents.replace(match[0], authStoreLine);
-      changed = true;
-    }
-  } else {
-    const suffix = contents.endsWith('\n') ? '' : '\n';
-    contents = `${contents}${suffix}${authStoreLine}\n`;
-    changed = true;
+  // A setting appended after a TOML table header belongs to that table.
+  // Write the credential-store setting before the first table instead.
+  const newline = contents.includes('\r\n') ? '\r\n' : '\n';
+  const firstTableIndex = contents.search(/^[ \t]*\[/mu);
+  const root =
+    firstTableIndex === -1 ? contents : contents.slice(0, firstTableIndex);
+  const tables = firstTableIndex === -1 ? '' : contents.slice(firstTableIndex);
+  const rootStore = root.match(authStoreRegex);
+  let nextRoot = root;
+  if (!rootStore) {
+    const separator = root && !root.endsWith('\n') ? newline : '';
+    nextRoot += `${separator}${authStoreLine}${newline}`;
+  } else if (rootStore[2].slice(1, -1) !== authStoreValue) {
+    nextRoot = root.replace(authStoreRegex, (_, prefix: string) => {
+      return `${prefix}"${authStoreValue}"`;
+    });
   }
+  const nextContents = nextRoot + tables;
+  const changed = nextContents !== contents;
 
   if (changed) {
     try {
-      await fs.promises.writeFile(configPath, contents, 'utf8');
+      await fs.promises.writeFile(configPath, nextContents, 'utf8');
     } catch {
       throw new Error('codex config persistence unavailable');
     }

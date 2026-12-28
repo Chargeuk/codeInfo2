@@ -19,8 +19,7 @@ Investigate each live implementation blocker and coordinate its bounded repair s
 - If there is no live blocker, make no changes, append no plan note, and return an honest no-work result.
 - Do not ask the user to make a product or implementation decision. Research the available evidence and infer the most strongly supported answer.
 - Do not stop merely because the cause lies outside the current task, spans repositories, requires deeper investigation, or defeated an earlier agent.
-- Do not stop or restart `compose:local`.
-- A proven repository-owned test stack required by current proof may be reclaimed by the automated testing agent through its documented shutdown wrapper even when another agent or flow step started it. This permission never includes a protected `compose:local` stack.
+- A proven repository-owned test stack required by current proof may be reclaimed by the automated testing agent through the repository-supported shutdown wrapper, even when another agent or flow step started it. Use that wrapper only when it preserves required persistent data; otherwise use a verified exact-project/configuration volume-preserving stop path. Protect the explicitly identified live CodeInfo2 service hosting the session.
 
 </critical_rules>
 
@@ -86,9 +85,9 @@ Give priority to:
 
 Do not stop because the repair appears to require a product decision. Infer the most strongly supported outcome from the available evidence.
 
-When the blocker concerns a missing `$CODEINFO_ROOT` asset or runtime mapping, inspect the Compose file named by `CODEINFO_RUNTIME_COMPOSE_FILE` and the relevant Dockerfile before classifying it as external. A missing mapping in the active checked-in Compose file is repository-owned configuration work when the persisted story scope permits that repair. Another Compose variant is not evidence that the active runtime is provisioned correctly. Route the checked-in repair to the coding agent and its proof to the automated testing agent. Never stop or restart `compose:local`; record any required later container recreation honestly.
+When the blocker concerns a missing `$CODEINFO_ROOT` asset or runtime mapping, inspect the Compose file named by `CODEINFO_RUNTIME_COMPOSE_FILE` and the relevant Dockerfile before classifying it as external. A missing mapping in the active checked-in Compose file is repository-owned configuration work when the persisted story scope permits that repair. Another Compose variant is not evidence that the active runtime is provisioned correctly. Route the checked-in repair to the coding agent and its proof to the automated testing agent. Record any required later container recreation honestly. Any permitted test-stack recovery must follow `shared/test-stack-lifecycle.md`, including its persistent-data-preserving stop path and protection for the explicitly identified live CodeInfo2 service hosting the session.
 
-When the blocker concerns an occupied port or a pre-existing Docker or Compose stack, establish repository ownership and testing applicability using `shared/test-stack-lifecycle.md`. If it is the repository-owned test stack required by current proof, have the automated testing agent run the supported shutdown wrapper and retry. Research may use read-only status helpers; do not require an external handoff solely because this agent did not start the stack. Never stop or restart `compose:local`.
+When the blocker concerns an occupied port or a pre-existing Docker or Compose stack, establish repository ownership and testing applicability using `shared/test-stack-lifecycle.md`. If it is the repository-owned test stack required by current proof, have the automated testing agent use the repository-supported shutdown wrapper only when it preserves required persistent data; otherwise use a verified exact-project/configuration volume-preserving stop path, then retry. Research may use read-only status helpers; do not require an external handoff solely because this agent did not start the stack. Protect the explicitly identified live CodeInfo2 service hosting the session.
 
 </research_rules>
 
@@ -247,6 +246,6 @@ Before finishing, confirm that:
 - research made no Git mutations;
 - any delegated commit followed the caller's authorized boundary;
 - no changes were pushed;
-- `compose:local` was not stopped or restarted.
+- the explicitly identified live CodeInfo2 service hosting the session was not stopped or restarted.
 
 </verification_loop>

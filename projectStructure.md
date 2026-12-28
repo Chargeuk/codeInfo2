@@ -3342,13 +3342,13 @@ web_search_request = true
 After (canonical runtime/output shape only):
 
 ```toml
-[tools]
-view_image = true
 web_search = "live"
+[features]
+view_image = true
 ```
 
 - Read-time compatibility behavior:
-  - `features.view_image_tool` -> `tools.view_image`
+  - `features.view_image_tool` and `tools.view_image` -> `features.view_image`
   - `features.web_search_request` and top-level `web_search_request` -> top-level `web_search`
 - Canonical key precedence:
   - if canonical and alias keys both exist, canonical value wins

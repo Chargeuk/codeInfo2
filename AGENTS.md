@@ -198,7 +198,7 @@ Shortcut:
 
 ### Stop Sequence
 
-1. Run `npm run compose:down`.
+1. Follow the shared test-stack lifecycle contract. Stacks required by the current checkout's configured implementation or testing workflow may be started, stopped, or restarted without active-use, idle, prior-agent, health, freshness, or disposable-state gates. Use `npm run compose:down` only when it preserves required persistent data; otherwise use a verified exact-project/configuration volume-preserving stop path. The parent-designated late step after native review stops all verified current-repository test stacks.
 
 ### Run Failure Diagnosis
 
@@ -207,22 +207,15 @@ Shortcut:
 3. Fix the failing container, config, or env issue.
 4. Re-run the same wrapper.
 
-### Repository-Owned Test Stack Reclamation
+### Repository-Owned Test Stack Lifecycle
 
-- Manual and automated testing agents may stop a pre-existing or stale Docker or Compose stack when current repository evidence proves that it belongs to a repository they are permitted to test and is the documented stack required by the current testing step.
-- Establish ownership from repository-supported wrappers, Compose configuration, and Compose metadata or labels. An occupied port or container name alone is not sufficient.
-- Reclaim the stack with its repository-supported shutdown wrapper, then continue the documented startup and proof lifecycle. The stack does not need to have been started by the same agent or flow step.
-- Do not interrupt a healthy stack in the middle of the current startup, test, and shutdown lifecycle.
-- If repository ownership or testing applicability remains uncertain, do not stop the stack; report the conflict honestly.
-- These permissions apply to repository test stacks only. The protected local development stack rules below still take precedence.
+Follow [`codeinfo_markdown/shared/test-stack-lifecycle.md`](codeinfo_markdown/shared/test-stack-lifecycle.md) when using or cleaning up stacks required by the current checkout's configured implementation or testing workflow. These stacks may be managed as configured without knowing which agent started them. The parent-designated late step after native review stops all verified current-repository test stacks without active-use or disposable-state gates. Preserve persistent data and the human-selected offset; protect the live CodeInfo2 service hosting this session.
 
 ## Local Stack Safety
 
-- If `docker-compose.local.yml` services are running, assume they may be hosting the current Codex or manual-testing session.
-- `codeinfo:local` is the live development stack, not the default close-out proof stack. Keep its bind-mounted `codeinfo_agents` and `codex_agents` trees untouched unless the user explicitly wants development-stack changes there.
-- Do not run `npm run compose:local:down`, `docker compose -f docker-compose.local.yml down`, or otherwise stop or remove `codeinfo2-*-local` containers unless the user explicitly instructs you to do so.
-- Do not restart or clean up the local stack just because it appears stale. If a task seems to require switching away from the local stack, stop and ask first.
-- Reason: the local compose stack may be the live runtime backing the current agent session, browser tooling, or proof flow; taking it down can kill the session and interrupt work in progress.
+- Protect the explicitly identified live CodeInfo2 service hosting the current agent session, including its bind-mounted `codeinfo_agents` and `codex_agents` trees.
+- A `docker-compose.local.yml` service or `*-local` project/container is not protected by its name alone. Verify whether it is the live session service and whether the verified target checkout requires it for testing; required target stacks can be started, stopped, or restarted as configured.
+- Do not stop the live CodeInfo2 service hosting this session. Preserve unrelated repositories, persistent data, and configured offsets as required by the shared lifecycle contract.
 
 ## Test Workflow
 

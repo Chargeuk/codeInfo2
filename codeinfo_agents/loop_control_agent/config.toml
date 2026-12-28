@@ -7,11 +7,9 @@ model_auto_compact_token_limit=180000
 hide_agent_reasoning = true
 model_reasoning_summary = "none"
 personality = "pragmatic"
-web_search_mode = "disabled"
 web_search = "disabled"
 
 [features]
-view_image_tool = false
 view_image = false
 
 [projects."/app/server"]

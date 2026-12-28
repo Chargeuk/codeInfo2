@@ -23,7 +23,7 @@ function assertTask21Coverage(content: string): void {
     '### Removed files (story-wide)',
     '### Modified files (story-wide)',
     '## Story 0000037 compatibility aliases (input accepted, canonical output only)',
-    '`features.view_image_tool` -> `tools.view_image`',
+    '`features.view_image_tool` and `tools.view_image` -> `features.view_image`',
     '`features.web_search_request` and top-level `web_search_request` -> top-level `web_search`',
     'aliases are accepted for compatibility input only and are not emitted as canonical output',
     T21_SUCCESS,

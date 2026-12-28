@@ -5,10 +5,10 @@ codeinfo_openai_endpoint = "http://192.168.1.3:8011/v1|responses,completions"
 approval_policy = "never"
 sandbox_mode    = "danger-full-access"
 personality = "pragmatic"
-web_search_mode = "live"
+web_search = "live"
 
 [features]
-view_image_tool = true
+view_image = true
 
 [mcp_servers]
 [mcp_servers.code_info]

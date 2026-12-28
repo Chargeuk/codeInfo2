@@ -83,7 +83,7 @@ function collectProductionFlowAgentTypes(
   return agentTypes;
 }
 
-test('root compose inventory for Task 11 remains scoped to the checked-in files', () => {
+test('root compose inventory remains scoped to the checked-in files', () => {
   const rootComposeFiles = execFileSync('git', ['ls-files', '-z', '--cached'], {
     cwd: repoRoot,
     encoding: 'utf8',

@@ -355,6 +355,17 @@ codeinfo_agents/<agentName>/
 - Delta re-embed AST behavior stays conservative: if no AST-supported file was added, changed, or deleted, AST rebuild is skipped entirely; if any AST-supported add/change/delete or boundary-crossing move is present, the runtime reuses the existing full AST rebuild path. Story 54 does not add partial AST updates or rename detection.
 - The checked-in Story 54 browser/runtime proof fixture is [`e2e/fixtures/repo/large-planning-doc.md`](./e2e/fixtures/repo/large-planning-doc.md), mounted at `/fixtures/repo/large-planning-doc.md` in the compose-backed runtime used by e2e and manual validation.
 
+### AST rebuilds and recovery
+
+- Full AST rebuilds stream each file into a private build in batches of up to 1,000 records per batch for each of symbols, edges, and references, and 500 module import records per batch. When any AST-supported file is added, changed, or deleted, every supported file is parsed again. An entirely unchanged repository or a change set limited to non-AST files skips the rebuild unless a rebuild is pending.
+- Readers use the public AST snapshot while the replacement is built. Publishing switches snapshots and cleanup removes obsolete data. Allow extra disk space for both snapshots during rebuilding. Run only one CodeInfo2 server per database.
+- An incomplete AST build is recovered on the next eligible re-embed. Existing restrictions on re-embedding errored or cancelled ingests still apply. Check ingest status and server logs to follow progress and diagnose failures.
+- For an interrupted run from before this recovery support, request a rebuild against the intended database. From `/app/server` in the server container, with `CODEINFO_MONGO_URI` explicitly configured for that database, run the command below using the exact absolute repository root stored in CodeInfo2. The container's current mount path may differ from the stored root. Then re-ingest the repository normally.
+
+```bash
+node dist/scripts/requestAstRebuild.js /absolute/stored-repository-root
+```
+
 ## Story 55 Durable Ingest Queue
 
 - Queueable ingest and re-embed requests now use one durable Mongo-backed queue instead of failing immediately whenever another ingest run is active.

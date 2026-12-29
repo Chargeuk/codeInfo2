@@ -9,6 +9,7 @@ import {
 import { append } from '../logStore.js';
 import { baseLogger } from '../logger.js';
 import { appendRepoBackedTransitiveConsumerLogs } from '../logging/transitiveConsumerMarkers.js';
+import { publishedAstStorageRoot, readAstSnapshot } from '../mongo/astBuild.js';
 import { AstCoverageModel } from '../mongo/astCoverage.js';
 import { type AstEdge, AstEdgeModel } from '../mongo/astEdge.js';
 import {
@@ -145,7 +146,11 @@ type AstModuleImportModelLike = {
   find: (query: Record<string, unknown>) => FindChain<AstModuleImportRow>;
 };
 
-type AstCoverageRow = { root: string };
+type AstCoverageRow = {
+  root: string;
+  activeStorageRoot?: string;
+  privateBuildOnly?: boolean;
+};
 
 type AstCoverageModelLike = {
   find: (query: Record<string, unknown>) => FindChain<AstCoverageRow>;
@@ -204,10 +209,10 @@ function logTransitiveContractRead(params: {
   });
 }
 
-function toSymbolRecord(symbol: AstSymbolRow): SymbolRecord {
+function toSymbolRecord(symbol: AstSymbolRow, root: string): SymbolRecord {
   return {
     symbolId: symbol.symbolId,
-    root: symbol.root,
+    root,
     relPath: symbol.relPath,
     fileHash: symbol.fileHash,
     language: symbol.language,
@@ -218,9 +223,9 @@ function toSymbolRecord(symbol: AstSymbolRow): SymbolRecord {
   };
 }
 
-function toEdgeRecord(edge: AstEdgeRow): EdgeRecord {
+function toEdgeRecord(edge: AstEdgeRow, root: string): EdgeRecord {
   return {
-    root: edge.root,
+    root,
     relPath: edge.relPath,
     fileHash: edge.fileHash,
     fromSymbolId: edge.fromSymbolId,
@@ -270,7 +275,11 @@ function selectAstEnabledRepos(
   repos: RepoEntry[],
   coverage: AstCoverageRow[],
 ): RepoEntry[] {
-  const roots = new Set(coverage.map((entry) => entry.root));
+  const roots = new Set(
+    coverage
+      .filter((entry) => !entry.privateBuildOnly)
+      .map((entry) => entry.root),
+  );
   const latestById = new Map<string, RepoEntry>();
   for (const repo of repos) {
     if (!roots.has(repo.containerPath)) continue;
@@ -311,30 +320,37 @@ function selectRepo(repos: RepoEntry[], repository: string): RepoEntry | null {
   });
 }
 
-async function resolveRepoRoot(
+async function withAstRepo<Result>(
   repository: string,
   deps: AstToolDeps,
-): Promise<{ root: string; repo: RepoEntry }> {
+  read: (snapshot: { root: string; storageRoot: string }) => Promise<Result>,
+): Promise<Result> {
   const { repos } = (await deps.listIngestedRepositories()) as ListReposResult;
   if (repos.length === 0) {
     throw new IngestRequiredError('No ingested repositories available');
   }
-  const coverage = await deps.astCoverageModel.find({}).lean().exec();
-  const astEnabledRepos = selectAstEnabledRepos(repos, coverage);
-  const repo = selectRepo(astEnabledRepos, repository);
-  if (!repo) {
-    throw new ValidationError([
-      `repository must be one of the AST-enabled repositories: ${formatAstRepoList(
-        astEnabledRepos,
-      )}`,
-    ]);
-  }
-  logTransitiveContractRead({
-    consumer: 'ast.toolService.resolveRepoRoot',
-    repository,
-    repo,
-  });
-  return { root: repo.containerPath, repo };
+  return readAstSnapshot(async () => {
+    const coverage = await deps.astCoverageModel.find({}).lean().exec();
+    const astEnabledRepos = selectAstEnabledRepos(repos, coverage);
+    const repo = selectRepo(astEnabledRepos, repository);
+    if (!repo) {
+      throw new ValidationError([
+        `repository must be one of the AST-enabled repositories: ${formatAstRepoList(
+          astEnabledRepos,
+        )}`,
+      ]);
+    }
+    logTransitiveContractRead({
+      consumer: 'ast.toolService.resolveRepoRoot',
+      repository,
+      repo,
+    });
+    const root = repo.containerPath;
+    const published = coverage.find(
+      (entry) => entry.root === root && !entry.privateBuildOnly,
+    );
+    return { root, storageRoot: publishedAstStorageRoot(root, published) };
+  }, read);
 }
 
 function ensureNonEmptyString(value: unknown, field: string, errors: string[]) {
@@ -551,17 +567,22 @@ export async function astListSymbols(
   const validated = validateAstListSymbols(params);
   logToolRequest('AstListSymbols', validated.repository);
   const resolvedDeps = resolveDeps(deps);
-  const { root } = await resolveRepoRoot(validated.repository, resolvedDeps);
-  const query: Record<string, unknown> = { root };
-  if (validated.kinds) {
-    query.kind = { $in: validated.kinds };
-  }
-  const results = await resolvedDeps.astSymbolModel
-    .find(query)
-    .limit(validated.limit)
-    .lean()
-    .exec();
-  return { symbols: results.map(toSymbolRecord) };
+  return withAstRepo(
+    validated.repository,
+    resolvedDeps,
+    async ({ root, storageRoot }) => {
+      const query: Record<string, unknown> = { root: storageRoot };
+      if (validated.kinds) {
+        query.kind = { $in: validated.kinds };
+      }
+      const results = await resolvedDeps.astSymbolModel
+        .find(query)
+        .limit(validated.limit)
+        .lean()
+        .exec();
+      return { symbols: results.map((symbol) => toSymbolRecord(symbol, root)) };
+    },
+  );
 }
 
 export async function astFindDefinition(
@@ -571,19 +592,27 @@ export async function astFindDefinition(
   const validated = validateAstFindDefinition(params);
   logToolRequest('AstFindDefinition', validated.repository);
   const resolvedDeps = resolveDeps(deps);
-  const { root } = await resolveRepoRoot(validated.repository, resolvedDeps);
-  let symbol: AstSymbolRow | null = null;
-  if (validated.symbolId) {
-    symbol = await resolvedDeps.astSymbolModel
-      .findOne({ root, symbolId: validated.symbolId })
-      .lean()
-      .exec();
-  } else if (validated.name) {
-    const query: Record<string, unknown> = { root, name: validated.name };
-    if (validated.kind) query.kind = validated.kind;
-    symbol = await resolvedDeps.astSymbolModel.findOne(query).lean().exec();
-  }
-  return { symbol: symbol ? toSymbolRecord(symbol) : null };
+  return withAstRepo(
+    validated.repository,
+    resolvedDeps,
+    async ({ root, storageRoot }) => {
+      let symbol: AstSymbolRow | null = null;
+      if (validated.symbolId) {
+        symbol = await resolvedDeps.astSymbolModel
+          .findOne({ root: storageRoot, symbolId: validated.symbolId })
+          .lean()
+          .exec();
+      } else if (validated.name) {
+        const query: Record<string, unknown> = {
+          root: storageRoot,
+          name: validated.name,
+        };
+        if (validated.kind) query.kind = validated.kind;
+        symbol = await resolvedDeps.astSymbolModel.findOne(query).lean().exec();
+      }
+      return { symbol: symbol ? toSymbolRecord(symbol, root) : null };
+    },
+  );
 }
 
 export async function astFindReferences(
@@ -593,19 +622,24 @@ export async function astFindReferences(
   const validated = validateAstFindReferences(params);
   logToolRequest('AstFindReferences', validated.repository);
   const resolvedDeps = resolveDeps(deps);
-  const { root } = await resolveRepoRoot(validated.repository, resolvedDeps);
-  const query: Record<string, unknown> = { root };
-  if (validated.symbolId) {
-    query.symbolId = validated.symbolId;
-  } else if (validated.name) {
-    query.name = validated.name;
-    if (validated.kind) query.kind = validated.kind;
-  }
-  const references = await resolvedDeps.astReferenceModel
-    .find(query)
-    .lean()
-    .exec();
-  return { references: references.map(toReferenceRecord) };
+  return withAstRepo(
+    validated.repository,
+    resolvedDeps,
+    async ({ storageRoot }) => {
+      const query: Record<string, unknown> = { root: storageRoot };
+      if (validated.symbolId) {
+        query.symbolId = validated.symbolId;
+      } else if (validated.name) {
+        query.name = validated.name;
+        if (validated.kind) query.kind = validated.kind;
+      }
+      const references = await resolvedDeps.astReferenceModel
+        .find(query)
+        .lean()
+        .exec();
+      return { references: references.map(toReferenceRecord) };
+    },
+  );
 }
 
 export async function astCallGraph(
@@ -615,39 +649,47 @@ export async function astCallGraph(
   const validated = validateAstCallGraph(params);
   logToolRequest('AstCallGraph', validated.repository);
   const resolvedDeps = resolveDeps(deps);
-  const { root } = await resolveRepoRoot(validated.repository, resolvedDeps);
+  return withAstRepo(
+    validated.repository,
+    resolvedDeps,
+    async ({ root, storageRoot }) => {
+      const seen = new Set<string>([validated.symbolId]);
+      let frontier = new Set<string>([validated.symbolId]);
+      const edges: AstEdgeRow[] = [];
 
-  const seen = new Set<string>([validated.symbolId]);
-  let frontier = new Set<string>([validated.symbolId]);
-  const edges: AstEdgeRow[] = [];
-
-  for (let depth = 0; depth < validated.depth; depth += 1) {
-    if (frontier.size === 0) break;
-    const frontierIds = Array.from(frontier);
-    const batch = await resolvedDeps.astEdgeModel
-      .find({ root, type: 'CALLS', fromSymbolId: { $in: frontierIds } })
-      .lean()
-      .exec();
-    const nextFrontier = new Set<string>();
-    for (const edge of batch) {
-      edges.push(edge);
-      if (!seen.has(edge.toSymbolId)) {
-        seen.add(edge.toSymbolId);
-        nextFrontier.add(edge.toSymbolId);
+      for (let depth = 0; depth < validated.depth; depth += 1) {
+        if (frontier.size === 0) break;
+        const frontierIds = Array.from(frontier);
+        const batch = await resolvedDeps.astEdgeModel
+          .find({
+            root: storageRoot,
+            type: 'CALLS',
+            fromSymbolId: { $in: frontierIds },
+          })
+          .lean()
+          .exec();
+        const nextFrontier = new Set<string>();
+        for (const edge of batch) {
+          edges.push(edge);
+          if (!seen.has(edge.toSymbolId)) {
+            seen.add(edge.toSymbolId);
+            nextFrontier.add(edge.toSymbolId);
+          }
+        }
+        frontier = nextFrontier;
       }
-    }
-    frontier = nextFrontier;
-  }
 
-  const symbols = await resolvedDeps.astSymbolModel
-    .find({ root, symbolId: { $in: Array.from(seen) } })
-    .lean()
-    .exec();
+      const symbols = await resolvedDeps.astSymbolModel
+        .find({ root: storageRoot, symbolId: { $in: Array.from(seen) } })
+        .lean()
+        .exec();
 
-  return {
-    nodes: symbols.map(toSymbolRecord),
-    edges: edges.map(toEdgeRecord),
-  };
+      return {
+        nodes: symbols.map((symbol) => toSymbolRecord(symbol, root)),
+        edges: edges.map((edge) => toEdgeRecord(edge, root)),
+      };
+    },
+  );
 }
 
 export async function astModuleImports(
@@ -657,17 +699,22 @@ export async function astModuleImports(
   const validated = validateAstModuleImports(params);
   logToolRequest('AstModuleImports', validated.repository);
   const resolvedDeps = resolveDeps(deps);
-  const { root } = await resolveRepoRoot(validated.repository, resolvedDeps);
-  const query: Record<string, unknown> = { root };
-  if (validated.relPath) query.relPath = validated.relPath;
-  const modules = await resolvedDeps.astModuleImportModel
-    .find(query)
-    .lean()
-    .exec();
-  return {
-    modules: modules.map((module) => ({
-      relPath: module.relPath,
-      imports: module.imports,
-    })),
-  };
+  return withAstRepo(
+    validated.repository,
+    resolvedDeps,
+    async ({ storageRoot }) => {
+      const query: Record<string, unknown> = { root: storageRoot };
+      if (validated.relPath) query.relPath = validated.relPath;
+      const modules = await resolvedDeps.astModuleImportModel
+        .find(query)
+        .lean()
+        .exec();
+      return {
+        modules: modules.map((module) => ({
+          relPath: module.relPath,
+          imports: module.imports,
+        })),
+      };
+    },
+  );
 }

@@ -31,6 +31,7 @@ import {
 } from '../../ingest/ingestJob.js';
 import { release } from '../../ingest/lock.js';
 import { query, resetStore } from '../../logStore.js';
+import { waitForAstBuildCleanupForTest } from '../../mongo/astBuild.js';
 import { AstCoverageModel } from '../../mongo/astCoverage.js';
 import { AstEdgeModel } from '../../mongo/astEdge.js';
 import { AstModuleImportModel } from '../../mongo/astModuleImport.js';
@@ -49,6 +50,7 @@ const baseAstResult: AstParseSuccess = {
   imports: [],
 };
 let mongoMocks: ReturnType<typeof setupMongoMocks>;
+let chromaMocks: ReturnType<typeof setupChromaMocks>;
 const createTempRepo = async (files: Record<string, string>) => {
   const root = await fs.mkdtemp(
     path.join(os.tmpdir(), 'codeinfo2-ingest-ast-'),
@@ -184,6 +186,12 @@ const setupChromaMocks = () => {
   const roots = {
     get: async () => ({ embeddings: [[0.1, 0.2, 0.3]] }),
     add: async () => {},
+    update: mock.fn<
+      (params: {
+        ids: string[];
+        metadatas: Record<string, unknown>[];
+      }) => Promise<void>
+    >(async () => {}),
     delete: async () => {},
   };
   mock.method(
@@ -387,7 +395,7 @@ beforeEach(() => {
   mock.restoreAll();
   mock.reset();
   resetCollectionsForTests();
-  setupChromaMocks();
+  chromaMocks = setupChromaMocks();
   mongoMocks = setupMongoMocks();
   __setQueueRuntimeOpsForTest({
     findOldestCleanupBlockedQueueRequest: async () => null,
@@ -402,6 +410,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await __waitForIngestRuntimeIdleForTest();
+  await waitForAstBuildCleanupForTest();
   mock.restoreAll();
   mock.reset();
   __resetIngestJobsForTest();
@@ -1062,6 +1071,7 @@ test('delta reembed no-change returns completed before AST parse and embedding c
     assert.equal(parseMock.mock.calls.length, 0);
     assert.equal(repoMocks.astCoveragePublication.mock.calls.length, 0);
     assert.equal(deps.getEmbedCalls(), 0);
+    assert.equal(chromaMocks.roots.update.mock.calls.length, 0);
     const earlyReturnLogs = query({
       text: '[DEV-0000038][T6] REEMBED_NO_CHANGE_EARLY_RETURN',
     });
@@ -1642,7 +1652,31 @@ test('failed publication after saving hashes retries on unchanged files without 
     await __waitForIngestRuntimeIdleForTest();
     assert.equal(mongoMocks.coverageRows.get(root)?.supportedFileCount, 8);
     assert.equal(mongoMocks.coverageRows.get(root)?.rebuildRequired, true);
+    assert.equal(chromaMocks.roots.update.mock.calls.length, 0);
 
+    const storedMetadata = {
+      root,
+      runId: 'previous-run',
+      state: 'completed',
+      lastIngestAt: '2024-01-01T00:00:00.000Z',
+      files: 7,
+      chunks: 12,
+      embedded: 12,
+      astSupportedFileCount: 8,
+      astLastIndexedAt: '2024-01-01T00:00:00.000Z',
+    };
+    mock.method(chromaMocks.roots, 'get', async () => ({
+      embeddings: [[0.1, 0.2, 0.3]],
+      ids: ['previous-run'],
+      metadatas: [storedMetadata],
+    }));
+    chromaMocks.roots.update.mock.mockImplementation(
+      async ({ ids, metadatas }) => {
+        assert.equal(mongoMocks.coverageRows.get(root)?.rebuildRequired, false);
+        assert.deepEqual(ids, ['previous-run']);
+        Object.assign(storedMetadata, metadatas[0]);
+      },
+    );
     const retryDeps = buildDeps({
       modelError: new Error('provider unavailable'),
     });
@@ -1655,6 +1689,69 @@ test('failed publication after saving hashes retries on unchanged files without 
     assert.equal(retryDeps.getEmbedCalls(), 0);
     assert.equal(mongoMocks.coverageRows.get(root)?.supportedFileCount, 1);
     assert.equal(mongoMocks.coverageRows.get(root)?.rebuildRequired, false);
+    assert.equal(chromaMocks.roots.update.mock.calls.length, 1);
+    assert.deepEqual(chromaMocks.roots.update.mock.calls[0]?.arguments[0].ids, [
+      'previous-run',
+    ]);
+    assert.deepEqual(
+      chromaMocks.roots.update.mock.calls[0]?.arguments[0].metadatas[0],
+      {
+        astSupportedFileCount: 1,
+        astSkippedFileCount: 0,
+        astFailedFileCount: 0,
+        astLastIndexedAt: storedMetadata.astLastIndexedAt,
+      },
+    );
+    assert.notEqual(
+      storedMetadata.astLastIndexedAt,
+      '2024-01-01T00:00:00.000Z',
+    );
+    assert.equal(storedMetadata.runId, 'previous-run');
+    assert.equal(storedMetadata.lastIngestAt, '2024-01-01T00:00:00.000Z');
+    assert.deepEqual(
+      [storedMetadata.files, storedMetadata.chunks, storedMetadata.embedded],
+      [7, 12, 12],
+    );
+  } finally {
+    await cleanup();
+  }
+});
+
+test('published unchanged-file AST retry remains completed if Chroma metadata refresh fails', async () => {
+  const { root, cleanup } = await createTempRepo({
+    'src/a.ts': 'export const a = 1;\n',
+  });
+  mockParseAstSource();
+  try {
+    mongoMocks.setIngestFileRows([
+      {
+        relPath: 'src/a.ts',
+        fileHash: await hashFile(path.join(root, 'src/a.ts')),
+      },
+    ]);
+    mongoMocks.coverageRows.set(root, { rebuildRequired: true });
+    mock.method(chromaMocks.roots, 'get', async () => ({
+      embeddings: [[0.1, 0.2, 0.3]],
+      ids: ['previous-run'],
+      metadatas: [{ root, state: 'completed' }],
+    }));
+    chromaMocks.roots.update.mock.mockImplementation(async () => {
+      throw new Error('Chroma unavailable');
+    });
+    const deps = buildDeps({ modelError: new Error('provider unavailable') });
+    const runId = await startIngest(
+      { path: root, name: 'repo', model: 'embed-model', operation: 'reembed' },
+      deps,
+    );
+    const status = await waitForTerminal(runId);
+    assert.equal(status.state, 'completed', status.lastError ?? undefined);
+    assert.equal(mongoMocks.coverageRows.get(root)?.rebuildRequired, false);
+    assert.equal(chromaMocks.roots.update.mock.calls.length, 1);
+    assert.equal(deps.getModelCalls(), 0);
+    assert.equal(deps.getEmbedCalls(), 0);
+    assert.ok(
+      query({ text: 'published AST root metadata refresh failed' }).length,
+    );
   } finally {
     await cleanup();
   }

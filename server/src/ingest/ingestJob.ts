@@ -2083,11 +2083,33 @@ async function processRun(runId: string, input: IngestJobInput) {
         }
         if (shouldFencePersistence()) return;
         await ensureNonReplayableBarrierBeforeFinalization();
+        const publishedPendingAstBuild = Boolean(pendingAstBuild);
         if (
           shouldFencePersistence() ||
           (pendingAstBuild && !(await publishPendingAstBuild()))
         )
           return;
+        if (
+          shouldEarlyReturnDeltaNoOp &&
+          publishedPendingAstBuild &&
+          latestRootSelection?.runId
+        ) {
+          try {
+            const rootMetadata: Metadata = {};
+            attachAstMetadata(rootMetadata);
+            const rootCollection = await getRootsCollection();
+            await rootCollection.update({
+              ids: [latestRootSelection.runId],
+              metadatas: [rootMetadata],
+            });
+          } catch (error) {
+            logWarning('published AST root metadata refresh failed', {
+              runId,
+              root,
+              reason: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
         setStatusAndPublish(
           runId,
           {

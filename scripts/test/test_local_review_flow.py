@@ -53,7 +53,8 @@ class LocalReviewFlowTests(unittest.TestCase):
         self.assertEqual(values["review_groups"][0]["flowNames"], ["pr_agent_review"])
         self.assertEqual([reset, reply], old[3]["steps"][1:3])
         for evidence in ("pr_review_batch:local_review_batch", "pr_target_reviews:",
-                         "exact current-batch", "exact pushed HEAD", "source or test Git commit"):
+                         "exact current-batch", "exact pushed HEAD", "source or test Git commit",
+                         "one same-head gates-only pass", "no request, push or description refresh"):
             self.assertIn(evidence, decision["question"])
         text = json.dumps(closeout)
         for evidence in ("local_review_closeout.md", "record_review_cycle_outcome.py",
@@ -118,8 +119,16 @@ class LocalReviewFlowTests(unittest.TestCase):
         gate, reset, loop = repair["steps"]
         self.assertEqual(gate["type"], "break")
         self.assertEqual(gate["breakOn"], "yes")
-        for phrase in ("accepted actionable review survivors", "actionable attributable automated failures",
-                       "partial or unavailable coverage"):
+        self.assertTrue(gate["breakOnFailure"])
+        self.assertNotIn("continueOnFailure", gate)
+        self.assertNotIn("continueOnInvalidResponse", gate)
+        for phrase in ("scheduler-assigned batch directory", "immutable batch-launch.md",
+                       "codeInfoTmp/reviews/<review_wave_id>-parallel-automated.json",
+                       "recover missing or imperfect evidence", "assigned candidate identities",
+                       "Answer no only on positive evidence", "accepted actionable review survivor",
+                       "independently attributable actionable failure", "permitted automated check",
+                       "either branch even when the other is incomplete",
+                       "does not authorize repair or imply a pass", "never resurrect removed findings"):
             self.assertIn(phrase, gate["question"])
         self.assertEqual(reset["agentType"], "research_agent")
         coordinator, publish, reingest, stop = loop["steps"]
@@ -260,6 +269,27 @@ class LocalReviewFlowTests(unittest.TestCase):
                     "actual successful applicable automated validation", "never retry an unchanged failure",
                 ):
                     self.assertIn(evidence, round_question)
+
+    def test_rounds_require_attributable_fixes_against_reviewed_candidate(self):
+        local = flow("local_review_current_plan")["steps"]
+        decisions = [labeled(local, phase + " Local Review")["steps"][1]
+                     for phase in ("Standard", "Deep")]
+        decisions.append(flow("pr_review_current_plan")["steps"][3]["steps"][-1])
+        for decision in decisions:
+            with self.subTest(identifier=decision["identifier"]):
+                self.assertTrue(decision["breakOnFailure"])
+                for phrase in ("fresh Git HEAD and source/test changes against the exact reviewed candidate",
+                               "Git history and diffs", "attributable repair evidence",
+                               "verified committed source or test fix", "remains in the current candidate",
+                               "plan-only administrative or evidence commits alone never justify another round",
+                               "intervening plan-only commits", "exact-head review",
+                               "preserve that coverage limit"):
+                    self.assertIn(phrase, decision["question"])
+
+    def test_shared_delegation_forwards_freshness_per_invocation(self):
+        shared = (ROOT / "codeinfo_markdown/codeinfo2_implement_story/shared.md").read_text()
+        for phrase in ("every agent-created assignment and follow-up", "during this invocation"):
+            self.assertIn(phrase, shared)
 
     def test_reviewer_groups(self):
         steps = flow("local_review_current_plan")["steps"]

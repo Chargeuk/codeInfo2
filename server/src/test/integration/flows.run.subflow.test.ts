@@ -762,6 +762,135 @@ for (const mode of ['subflow', 'subflowWave'] as const) {
   });
 }
 
+test('story root dispatch refreshes evidence on every instruction, decision and retry through nested flows', async () => {
+  await runWithTestEnvOverrides({ FLOW_AND_COMMAND_RETRIES: '2' }, async () => {
+    await withChildLookupFixture(async ({ working, owner, write, launch }) => {
+      await fs.mkdir(path.join(working, 'codeinfo_markdown'));
+      await fs.writeFile(
+        path.join(working, 'codeinfo_markdown', 'fresh.md'),
+        'markdown evidence task',
+      );
+      await write(path.join(owner, 'flows'), 'codeinfo2_implement_story', [
+        llmStep('inline evidence task'),
+        {
+          type: 'llm',
+          agentType: 'planning_agent',
+          identifier: 'planner',
+          markdownFile: 'fresh.md',
+        },
+        {
+          type: 'startLoop',
+          maxIterations: 2,
+          steps: [
+            {
+              type: 'break',
+              agentType: 'planning_agent',
+              identifier: 'planner',
+              question: 'Is evidence ready?',
+              breakOn: 'yes',
+              breakOnFailure: true,
+            },
+          ],
+        },
+        subflowStep('Child', 'fresh-child'),
+      ]);
+      await write(path.join(working, 'flows'), 'fresh-child', [
+        subflowStep('Grandchild', 'fresh-grandchild'),
+      ]);
+      await write(path.join(working, 'flows'), 'fresh-grandchild', [
+        llmStep('nested evidence task'),
+      ]);
+      await write(
+        path.join(owner, 'flows'),
+        'codeinfo2_implement_story_extra',
+        [llmStep('unrelated task')],
+      );
+      const messages: string[] = [];
+      let decisions = 0;
+      const parent = await launch({
+        flowName: 'codeinfo2_implement_story',
+        input: { review_batch: { batch_root: '/assigned/batch' } },
+        chatFactory: () =>
+          new SubflowChat(0, ({ message }) => {
+            messages.push(message);
+            if (message.includes('Is evidence ready?')) {
+              decisions += 1;
+              return decisions === 1
+                ? '{"answer":"maybe"}'
+                : decisions === 2
+                  ? '{"answer":"no"}'
+                  : '{"answer":"yes"}';
+            }
+          }),
+      });
+      await waitForLookupRun(parent.conversationId);
+      assert.equal(
+        (await getFlowRunStatus(parent.conversationId))?.status,
+        'ok',
+      );
+      assert.equal(decisions, 3);
+      assert.equal(messages.length, 6);
+      for (const message of messages) {
+        assert.equal(message.split('\n\nFresh evidence\n').length - 1, 1);
+        assert.match(message, /agents may have changed files or evidence/u);
+        assert.match(message, /previous understanding may be incorrect/u);
+        assert.match(
+          message,
+          /tools in THIS invocation.*reread relevant files.*recheck current values/u,
+        );
+        assert.match(message, /identical instructions/u);
+        assert.match(message, /after delegated changes/u);
+        assert.match(message, /assigned pinned candidates/u);
+        assert.match(
+          message,
+          /Never repeat tests or side effects merely to refresh/u,
+        );
+      }
+      assert.ok(
+        messages.some((message) => message.includes('inline evidence task')),
+      );
+      assert.ok(
+        messages.some((message) => message.includes('markdown evidence task')),
+      );
+      assert.ok(
+        messages.some((message) => message.includes('nested evidence task')),
+      );
+      const decisionMessages = messages.filter((message) =>
+        message.includes('Is evidence ready?'),
+      );
+      assert.equal(decisionMessages.length, 3);
+      for (const message of messages.filter(
+        (item) => !item.includes('nested evidence task'),
+      )) {
+        assert.match(message, /# Scheduler-assigned review batch/u);
+        assert.ok(message.includes('/assigned/batch'));
+      }
+      for (const message of decisionMessages) {
+        assert.match(
+          message,
+          /Answer with JSON only: \{"answer":"yes"\} or \{"answer":"no"\}\./u,
+        );
+      }
+      assert.match(decisionMessages[1], /previous attempt/u);
+
+      const unrelatedMessages: string[] = [];
+      const unrelated = await launch({
+        flowName: 'codeinfo2_implement_story_extra',
+        chatFactory: () =>
+          new SubflowChat(0, ({ message }) => {
+            unrelatedMessages.push(message);
+          }),
+      });
+      await waitForLookupRun(unrelated.conversationId);
+      assert.equal(
+        (await getFlowRunStatus(unrelated.conversationId))?.status,
+        'ok',
+      );
+      assert.deepEqual(unrelatedMessages, ['unrelated task']);
+    });
+  });
+});
+
 test('native default child uses harness instructions with working overrides and nested lookup returns to working repository', async () => {
   await withChildLookupFixture(
     async ({ working, owner, harness, fallback, write, launch }) => {
@@ -992,8 +1121,13 @@ test('native unreadable local child reports its underlying cause and isolates an
 });
 
 for (const mode of ['subflow', 'subflowWave'] as const) {
-  for (const local of [true, false]) {
-    test(`native ${mode} pins ${local ? 'local' : 'default'} root through authored wait and startup wait recovery`, async () => {
+  for (const [local, story] of [
+    [true, false],
+    [false, false],
+    ...(mode === 'subflow' ? [[true, true]] : []),
+  ]) {
+    const parentName = story ? 'codeinfo2_implement_story' : 'parent';
+    test(`native ${mode} pins ${local ? 'local' : 'default'} ${story ? 'story ' : ''}root through authored wait and startup wait recovery`, async () => {
       await withChildLookupFixture(
         async ({ working, owner, fallback, write, launch }) => {
           const selectedRoot = local ? path.join(working, 'flows') : fallback;
@@ -1011,7 +1145,7 @@ for (const mode of ['subflow', 'subflowWave'] as const) {
             },
             resumeFlowRun: (params) => launch({ ...params, chatFactory }),
           });
-          await write(path.join(owner, 'flows'), 'parent', [
+          await write(path.join(owner, 'flows'), parentName, [
             childLookupStep(mode, 'child'),
           ]);
           await write(selectedRoot, 'child', [
@@ -1022,6 +1156,7 @@ for (const mode of ['subflow', 'subflowWave'] as const) {
             llmStep('wrong inherited parent definition'),
           ]);
           const parent = await launch({
+            flowName: parentName,
             chatFactory,
             onStopUnwindCheckpoint: ({ checkpoint }) => {
               if (checkpoint === 'runSubflowJobs.child_wait_observed')
@@ -1076,9 +1211,18 @@ for (const mode of ['subflow', 'subflowWave'] as const) {
             persistedLookupState(child._id)?.runLifecycle?.status,
             'ok',
           );
-          assert.deepEqual(messages, [
-            local ? 'pinned local' : 'pinned default',
-          ]);
+          if (story) {
+            assert.equal(messages.length, 1);
+            assert.ok(messages[0]!.startsWith('pinned local'));
+            assert.equal(
+              messages[0]!.split('\n\nFresh evidence\n').length - 1,
+              1,
+            );
+          } else {
+            assert.deepEqual(messages, [
+              local ? 'pinned local' : 'pinned default',
+            ]);
+          }
           assert.equal(
             persistedLookupState(child._id)?.flowDefinitionRoot,
             selectedRoot,

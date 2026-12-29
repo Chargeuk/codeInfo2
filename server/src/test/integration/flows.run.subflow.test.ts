@@ -1121,8 +1121,13 @@ test('native unreadable local child reports its underlying cause and isolates an
 });
 
 for (const mode of ['subflow', 'subflowWave'] as const) {
-  for (const local of [true, false]) {
-    test(`native ${mode} pins ${local ? 'local' : 'default'} root through authored wait and startup wait recovery`, async () => {
+  for (const [local, story] of [
+    [true, false],
+    [false, false],
+    ...(mode === 'subflow' ? [[true, true]] : []),
+  ]) {
+    const parentName = story ? 'codeinfo2_implement_story' : 'parent';
+    test(`native ${mode} pins ${local ? 'local' : 'default'} ${story ? 'story ' : ''}root through authored wait and startup wait recovery`, async () => {
       await withChildLookupFixture(
         async ({ working, owner, fallback, write, launch }) => {
           const selectedRoot = local ? path.join(working, 'flows') : fallback;
@@ -1140,7 +1145,7 @@ for (const mode of ['subflow', 'subflowWave'] as const) {
             },
             resumeFlowRun: (params) => launch({ ...params, chatFactory }),
           });
-          await write(path.join(owner, 'flows'), 'parent', [
+          await write(path.join(owner, 'flows'), parentName, [
             childLookupStep(mode, 'child'),
           ]);
           await write(selectedRoot, 'child', [
@@ -1151,6 +1156,7 @@ for (const mode of ['subflow', 'subflowWave'] as const) {
             llmStep('wrong inherited parent definition'),
           ]);
           const parent = await launch({
+            flowName: parentName,
             chatFactory,
             onStopUnwindCheckpoint: ({ checkpoint }) => {
               if (checkpoint === 'runSubflowJobs.child_wait_observed')
@@ -1205,9 +1211,18 @@ for (const mode of ['subflow', 'subflowWave'] as const) {
             persistedLookupState(child._id)?.runLifecycle?.status,
             'ok',
           );
-          assert.deepEqual(messages, [
-            local ? 'pinned local' : 'pinned default',
-          ]);
+          if (story) {
+            assert.equal(messages.length, 1);
+            assert.ok(messages[0]!.startsWith('pinned local'));
+            assert.equal(
+              messages[0]!.split('\n\nFresh evidence\n').length - 1,
+              1,
+            );
+          } else {
+            assert.deepEqual(messages, [
+              local ? 'pinned local' : 'pinned default',
+            ]);
+          }
           assert.equal(
             persistedLookupState(child._id)?.flowDefinitionRoot,
             selectedRoot,

@@ -6236,6 +6236,7 @@ async function runFlowUnlocked(params: {
   flowName: string;
   flow: FlowFile;
   flowPath: string[];
+  guidanceRootFlowName?: string;
   repositoryContext: FlowCommandRepositoryContext;
   agentByName: Map<string, Awaited<ReturnType<typeof discoverAgents>>[number]>;
   conversationId: string;
@@ -7151,8 +7152,10 @@ async function runFlowUnlocked(params: {
       },
     ) => Promise<void>;
   }): Promise<FlowInstructionResult> => {
-    const instruction = params.flowPath[0]?.startsWith(
-      'codeinfo2_implement_story@',
+    const instruction = (
+      params.guidanceRootFlowName !== undefined
+        ? params.guidanceRootFlowName === 'codeinfo2_implement_story'
+        : params.flowPath[0]?.startsWith('codeinfo2_implement_story@')
     )
       ? `${instructionParams.instruction}\n\nFresh evidence\nOther agents may have changed files or evidence without your knowledge. Your previous understanding may be incorrect. When depending on mutable state, use tools in THIS invocation to reread relevant files and recheck current values. Do this even for identical instructions. Repeat after delegated changes. Respect your scope and assigned pinned candidates. Never repeat tests or side effects merely to refresh.`
       : instructionParams.instruction;
@@ -9540,6 +9543,7 @@ async function runFlowUnlocked(params: {
         nativeChild: true,
         parentConversationId: params.conversationId,
         flowPath: params.flowPath,
+        guidanceRootFlowName: params.guidanceRootFlowName,
         codexReviewModelId: params.codexReviewModelId,
         working_folder:
           childResumeState.workingFolder ??
@@ -9976,6 +9980,7 @@ async function runFlowUnlocked(params: {
             stepProgressPrefix: command.stepProgress,
             parentConversationId: params.conversationId,
             flowPath: params.flowPath,
+            guidanceRootFlowName: params.guidanceRootFlowName,
             codexReviewModelId: params.codexReviewModelId,
             working_folder:
               job.workingFolder ??
@@ -13018,7 +13023,10 @@ async function runFlowUnlocked(params: {
 }
 
 export async function startFlowRun(
-  params: FlowRunStartParams & { nativeChild?: true },
+  params: FlowRunStartParams & {
+    nativeChild?: true;
+    guidanceRootFlowName?: string;
+  },
 ): Promise<FlowRunStartResult> {
   const flowName = params.flowName.trim();
   if (params.startStep !== undefined &&
@@ -13048,6 +13056,16 @@ export async function startFlowRun(
   let existingConversation = requestedConversationId
     ? await getConversation(requestedConversationId)
     : null;
+  const resumeAncestors = params.resumeStepPath
+    ? existingConversation?.flags?.flowChild?.ancestors
+    : undefined;
+  const resumeRoot = Array.isArray(resumeAncestors)
+    ? resumeAncestors[0]
+    : undefined;
+  const guidanceRootFlowName =
+    (isRecord(resumeRoot) && typeof resumeRoot.flowName === 'string'
+      ? resumeRoot.flowName
+      : undefined) ?? params.guidanceRootFlowName;
   const trustedRequestedFlowState =
     existingConversation?.flowName === flowName
       ? parseFlowResumeState(
@@ -13806,6 +13824,7 @@ export async function startFlowRun(
         flowName,
         flow,
         flowPath,
+        guidanceRootFlowName,
         repositoryContext,
         agentByName: flowAgentByName,
         conversationId,

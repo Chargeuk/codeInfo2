@@ -47,6 +47,20 @@ function route(url) {
     localPrefix: role === 'playwright' ? '/playwright' : '',
   };
 }
+function allowedRequest(req) {
+  const hosts = [];
+  for (let i = 0; i < req.rawHeaders.length; i += 2) {
+    const name = req.rawHeaders[i].toLowerCase();
+    if (name === 'origin') return false;
+    if (name === 'host') hosts.push(req.rawHeaders[i + 1]);
+  }
+  return (
+    hosts.length === 1 &&
+    ['localhost', '127.0.0.1', '[::1]', 'host.docker.internal'].some(
+      (hostname) => hosts[0].toLowerCase() === `${hostname}:${port}`,
+    )
+  );
+}
 async function credentials() {
   const state = JSON.parse(await readFile(stateFile, 'utf8'));
   if (
@@ -89,6 +103,10 @@ function options(info, state, method, headers = {}) {
   };
 }
 const server = http.createServer(async (req, res) => {
+  if (!allowedRequest(req)) {
+    res.writeHead(403).end();
+    return;
+  }
   const info = route(req.url);
   if (!info || !['GET', 'PUT'].includes(req.method)) {
     res.writeHead(404).end();
@@ -150,6 +168,10 @@ const server = http.createServer(async (req, res) => {
   }
 });
 server.on('upgrade', async (req, socket, head) => {
+  if (!allowedRequest(req)) {
+    socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+    return;
+  }
   const info = route(req.url);
   if (!info || !info.target.startsWith('/devtools/')) {
     socket.end('HTTP/1.1 404 Not Found\r\n\r\n');

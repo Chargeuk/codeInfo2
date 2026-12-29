@@ -1,4 +1,7 @@
+// Synchronous CommonJS preload patches node:net before the probe starts.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
 const net = require('node:net');
+// eslint-disable-next-line @typescript-eslint/no-require-imports
 const { EventEmitter } = require('node:events');
 
 net.createServer = () => {

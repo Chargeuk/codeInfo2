@@ -166,6 +166,40 @@ setup() {
   done
 }
 
+@test "host-browser leaves multiple explicit Compose files and their arguments intact" {
+  printf '%s\n' 'CODEINFO_BROWSER_RENDERER=host_browser' > "${CODEINFO2_TASK9_TMPDIR}/.env.local"
+  : > "${CODEINFO2_TASK9_TMPDIR}/docker-compose.yml"
+  : > "${CODEINFO2_TASK9_TMPDIR}/docker-compose.local.yml"
+  local base form
+  local -a args
+  for base in docker-compose.yml docker-compose.local.yml; do
+    for form in short long equals attached attached_equals mixed; do
+      case "${form}" in
+        short) args=(-f "${CODEINFO2_TASK9_TMPDIR}/${base}" -f 'custom overlay.yml') ;;
+        long) args=(--file "${CODEINFO2_TASK9_TMPDIR}/${base}" --file 'custom overlay.yml') ;;
+        equals) args=("--file=${CODEINFO2_TASK9_TMPDIR}/${base}" '--file=custom overlay.yml') ;;
+        attached) args=("-f${CODEINFO2_TASK9_TMPDIR}/${base}" '-fcustom overlay.yml') ;;
+        attached_equals) args=("-f=${CODEINFO2_TASK9_TMPDIR}/${base}" '-f=custom overlay.yml') ;;
+        mixed) args=(-f "${CODEINFO2_TASK9_TMPDIR}/${base}" '-f=custom overlay.yml') ;;
+      esac
+      : > "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+      run env CODEINFO_DOCKER_BIN="${CODEINFO2_DOCKER_FIXTURE_BIN}" \
+        CODEINFO_TEST_DOCKER_COMPOSE_CONFIG_JSON="${CODEINFO2_COMPOSE_FIXTURE_DIR}/host-network-local-valid.json" \
+        CODEINFO_TEST_DOCKER_FIXTURE_LOG="${CODEINFO_TEST_DOCKER_FIXTURE_LOG}" \
+        CODEINFO_TEST_DISABLE_REAL_PORT_CHECKS=1 CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1 \
+        bash "${CODEINFO2_REPO_ROOT}/scripts/docker-compose-with-env.sh" "${args[@]}" up -d
+      assert_success
+      assert_output --partial 'host-browser overlay skipped'
+      run grep -F -- "compose ${args[*]} up -d" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+      assert_success
+      run grep -F -- 'docker-compose.host-browser.yml' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+      assert_failure
+      run grep -F -- 'codeinfo2-host-browser-probe-' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+      assert_failure
+    done
+  done
+}
+
 @test "invalid host-browser probe ports fall back to CPU" {
   local host_browser_test_token=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
   printf '%s\n' 'CODEINFO_BROWSER_RENDERER=host_browser' > "${CODEINFO2_TASK9_TMPDIR}/.env.local"
@@ -570,6 +604,27 @@ EOF
     run grep -F 'docker-compose.optional-share.yml up -d' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
     assert_success
   done
+}
+
+@test "host-browser preserves the wrapper-added optional share overlay" {
+  local share_path="${CODEINFO2_TASK9_TMPDIR}/network share"
+  local fixture_bin="${CODEINFO2_TASK9_TMPDIR}/bin"
+  mkdir -p "${share_path}" "${fixture_bin}"
+  cat > "${fixture_bin}/findmnt" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' '{"filesystems":[{"source":"\\x5c\\x5cfileserver\\x5cShared","fstype":"9p","options":"rw,relatime,aname=drvfs;path=UNC\\x5cfileserver\\x5cShared;uid=1000"}]}'
+EOF
+  chmod +x "${fixture_bin}/findmnt"
+  codeinfo2_make_linux_share_fixture "${fixture_bin}"
+  printf '%s\n' 'CODEINFO_BROWSER_RENDERER=host_browser' > "${CODEINFO2_TASK9_TMPDIR}/.env.local"
+  printf '%s\n' '{"version":1,"port":24876,"token":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}' > "${CODEINFO2_TASK9_TMPDIR}/.codeinfo-host-browser.json"
+  codeinfo2_run_compose_wrapper docker-compose.local.yml host-network-local-valid.json \
+    CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1 CODEINFO_TEST_DOCKER_RUN_STDOUT=24876 \
+    "PATH=${fixture_bin}:${PATH}" "NODE_OPTIONS=--require=${fixture_bin}/linux.cjs" \
+    "CODEINFO_TEST_DOCKER_COMPOSE_ENVIRONMENT_OUTPUT=CODEINFO_OPTIONAL_SHARE_PATH=${share_path}"
+  assert_success
+  run grep -F -- "-f ${CODEINFO2_REPO_ROOT}/docker-compose.optional-share.yml -f ${CODEINFO2_TASK9_TMPDIR}/docker-compose.host-browser.yml up -d" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+  assert_success
 }
 
 @test "optional local share rejects 9p mounts with incorrect UNC or drvfs metadata" {

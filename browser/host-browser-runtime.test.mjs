@@ -10,6 +10,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { resolveConfiguredTestTimeoutMs } from '../server/src/test/support/testTimeouts.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(path.join(here, '../server/package.json'));
@@ -36,7 +37,7 @@ function start(script, env) {
   const ready = new Promise((resolve, reject) => {
     const deadline = setTimeout(
       () => reject(new Error(`Process did not start: ${errors}`)),
-      10000,
+      resolveConfiguredTestTimeoutMs(10000),
     );
     child.stdout.on('data', (chunk) => {
       output += chunk;
@@ -80,6 +81,23 @@ function get(url, headers = {}) {
       );
     });
     request.on('error', reject);
+  });
+}
+
+function rawStatus(port, request) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ port, host: '127.0.0.1' });
+    let response = '';
+    socket.on('error', reject);
+    socket.on('data', (chunk) => {
+      response += chunk;
+      if (response.includes('\r\n\r\n')) {
+        socket.destroy();
+        resolve(Number(/^HTTP\/1\.1 (\d{3})/.exec(response)?.[1]));
+      }
+    });
+    socket.on('end', () => reject(new Error('Incomplete HTTP response')));
+    socket.once('connect', () => socket.write(request));
   });
 }
 
@@ -267,6 +285,85 @@ test('relay routes discovery and websocket traffic by role and closes cleanly', 
       ['/local/playwright/json/version/', `Bearer ${token}`],
       ['/local/playwright/devtools/browser/test-id', `Bearer ${token}`],
     ]);
+    for (const hostname of [
+      'localhost',
+      'LOCALHOST',
+      '127.0.0.1',
+      '[::1]',
+      'HOST.DOCKER.INTERNAL',
+    ]) {
+      for (const prefix of ['', '/playwright']) {
+        const host = `${hostname}:${relayPort}`;
+        const before = seen.length;
+        const response = await get(
+          `http://127.0.0.1:${relayPort}${prefix}/json/version`,
+          { host },
+        );
+        assert.equal(response.status, 200);
+        const ws = new WebSocket(
+          `ws://127.0.0.1:${relayPort}${prefix}/devtools/browser/test-id`,
+          { headers: { host } },
+        );
+        await once(ws, 'open');
+        const closed = once(ws, 'close');
+        ws.close();
+        await closed;
+        assert.equal(seen.length, before + 2);
+      }
+    }
+    const invalidHeaders = [
+      '',
+      'Host: localhost\r\n',
+      `Host: localhost:${relayPort + 1}\r\n`,
+      `Host: localhost.evil:${relayPort}\r\n`,
+      `Host: user@localhost:${relayPort}\r\n`,
+      `Host: localhost:0${relayPort}\r\n`,
+      `Host: localhost:${relayPort}\u0000\r\n`,
+      `Host: localhost:${relayPort}, localhost:${relayPort}\r\n`,
+      `Host: localhost:${relayPort}\r\nHost: localhost:${relayPort}\r\n`,
+      `Host: localhost:${relayPort}\r\nOrigin: null\r\n`,
+      `Host: localhost:${relayPort}\r\nOrigin: http://localhost:${relayPort}\r\n`,
+      `Host: localhost:${relayPort}\r\nOrigin:\r\n`,
+      `Host: localhost:${relayPort}\r\nOrigin: null\r\nOrigin: null\r\n`,
+    ];
+    for (const prefix of ['', '/playwright']) {
+      for (const headers of invalidHeaders) {
+        for (const upgrade of [false, true]) {
+          const before = seen.length;
+          const target = upgrade
+            ? `${prefix}/devtools/browser/test-id`
+            : `${prefix}/json/version`;
+          const upgradeHeaders = upgrade
+            ? 'Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n'
+            : 'Connection: close\r\n';
+          const status = await rawStatus(
+            relayPort,
+            `GET ${target} HTTP/1.1\r\n${headers}${upgradeHeaders}\r\n`,
+          );
+          assert.ok([400, 403].includes(status), `unexpected status ${status}`);
+          assert.equal(seen.length, before);
+        }
+      }
+    }
+    // Rejection also precedes reading credentials when the state is absent.
+    await fs.rename(stateFile, `${stateFile}.hidden`);
+    try {
+      for (const upgrade of [false, true]) {
+        const target = upgrade ? '/devtools/browser/test-id' : '/json/version';
+        const connection = upgrade
+          ? 'Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n'
+          : 'Connection: close\r\n';
+        assert.equal(
+          await rawStatus(
+            relayPort,
+            `GET ${target} HTTP/1.1\r\nHost: localhost:${relayPort}\r\nOrigin: null\r\n${connection}\r\n`,
+          ),
+          403,
+        );
+      }
+    } finally {
+      await fs.rename(`${stateFile}.hidden`, stateFile);
+    }
     for (const [prefix, role] of [
       ['', 'devtools'],
       ['/playwright', 'playwright'],

@@ -72,6 +72,13 @@ Standalone Playwright runs use their bundled Chromium. The wrapper leaves
 implicit user-defined Compose file selections intact. Host rendering does not
 change CPU or NVIDIA rendering modes.
 
+Custom multi-file Compose selections skip the host-browser overlay. The relay
+accepts `localhost`, `127.0.0.1`, `[::1]`, and `host.docker.internal` as the
+`Host` name when paired with the actual relay port. It rejects requests with an
+`Origin` header over both HTTP and WebSocket. Node MCP agents work without one.
+The relay still listens on `127.0.0.1`, so the `Host` allowlist does not grant
+network access.
+
 For Docker running on the same host, the default loopback address is used. If
 the containers must reach the host through another interface, set
 `CODEINFO_HOST_BROWSER_ADDRESS` in the repository-root `.env.local` to the

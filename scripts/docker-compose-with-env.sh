@@ -170,8 +170,13 @@ parse_compose_args() {
           shift 2
           continue
           ;;
-        --file=* | --env-file=* | --project-name=* | --profile=* | --project-directory=* | --ansi=* | --progress=*)
+        -f?* | --file=* | --env-file=* | --project-name=* | --profile=* | --project-directory=* | --ansi=* | --progress=*)
           case "$1" in
+            -f?*)
+              local file_value="${1#-f}"
+              COMPOSE_FILES+=("${file_value#=}")
+              COMPOSE_FILE_EXPLICIT=1
+              ;;
             --file=*)
               COMPOSE_FILES+=("${1#*=}")
               COMPOSE_FILE_EXPLICIT=1
@@ -201,7 +206,8 @@ parse_compose_args() {
     shift
   done
 
-  if [ "${#COMPOSE_FILES[@]}" -eq 0 ]; then
+  COMPOSE_USER_FILE_COUNT="${#COMPOSE_FILES[@]}"
+  if [ "${COMPOSE_USER_FILE_COUNT}" -eq 0 ]; then
     COMPOSE_FILES=("docker-compose.yml")
   fi
 }
@@ -525,6 +531,7 @@ process.exit(selectedBase === "docker-compose.yml" && !overrides.some(name => fs
 
 host_browser_compose_selection_safe() {
   local repo_root="$1" selected compose_file
+  [ "${COMPOSE_USER_FILE_COUNT}" -le 1 ] || return 1
   selected="$(node -e 'process.stdout.write(require("node:path").resolve(process.argv[1]))' "${COMPOSE_FILES[0]}")"
   case "${selected}" in
     "${repo_root}/docker-compose.yml" | "${repo_root}/docker-compose.local.yml") ;;

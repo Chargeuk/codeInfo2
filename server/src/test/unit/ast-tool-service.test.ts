@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
 import test from 'node:test';
 
 import {
@@ -53,7 +54,11 @@ const buildModel = <T extends Record<string, unknown>>(
 });
 
 const buildCoverageModel = (
-  rows: Array<{ root: string }>,
+  rows: Array<{
+    root: string;
+    activeStorageRoot?: string;
+    privateBuildOnly?: boolean;
+  }>,
   onQuery?: (query: Query) => void,
 ) => ({
   find: (query: Query) => {
@@ -395,6 +400,90 @@ test('tool service call graph respects depth', async () => {
   assert.ok(result.nodes.some((node) => node.symbolId === 'B'));
   assert.ok(result.nodes.some((node) => node.symbolId === 'C'));
   assert.ok(!result.nodes.some((node) => node.symbolId === 'D'));
+});
+
+test('tool service excludes the first private AST build from the enabled repositories', async () => {
+  await assert.rejects(
+    astListSymbols(
+      { repository: 'repo' },
+      {
+        listIngestedRepositories: async () => ({
+          repos: buildRepos([{ id: 'repo', containerPath: '/root' }]),
+          lockedModelId: null,
+        }),
+        astCoverageModel: buildCoverageModel([
+          { root: '/root', privateBuildOnly: true },
+        ]),
+        astSymbolModel: buildModel([], () =>
+          assert.fail('private AST was queried'),
+        ),
+      },
+    ),
+    (error: unknown) =>
+      error instanceof ValidationError &&
+      error.details.some((detail) => detail.endsWith('none')),
+  );
+});
+
+test('call graph retains one published storage root across all queries and returns the public root', async () => {
+  const root = '/root';
+  const identity = createHash('sha256').update(root).digest('hex');
+  const oldStorageRoot = `ast-build:${identity}:${randomUUID()}`;
+  const newStorageRoot = `ast-build:${identity}:${randomUUID()}`;
+  const coverage = { root, activeStorageRoot: oldStorageRoot };
+  const edgeQueries: Query[] = [];
+  const symbols = ['A', 'B', 'C'].map((symbolId) => ({
+    root: oldStorageRoot,
+    relPath: `${symbolId}.ts`,
+    fileHash: 'hash',
+    language: 'typescript',
+    kind: 'Function',
+    name: symbolId,
+    range: { start: { line: 1, column: 1 }, end: { line: 1, column: 2 } },
+    symbolId,
+  }));
+  const edges = [
+    ['A', 'B'],
+    ['B', 'C'],
+  ].map(([fromSymbolId, toSymbolId]) => ({
+    root: oldStorageRoot,
+    relPath: `${fromSymbolId}.ts`,
+    fileHash: 'hash',
+    type: 'CALLS',
+    fromSymbolId,
+    toSymbolId,
+  }));
+  const result = await astCallGraph(
+    { repository: 'repo', symbolId: 'A', depth: 2 },
+    {
+      listIngestedRepositories: async () => ({
+        repos: buildRepos([{ id: 'repo', containerPath: root }]),
+        lockedModelId: null,
+      }),
+      astCoverageModel: buildCoverageModel([coverage]),
+      astSymbolModel: buildModel(symbols, (query) => {
+        assert.deepEqual(query, {
+          root: oldStorageRoot,
+          symbolId: { $in: ['A', 'B', 'C'] },
+        });
+      }),
+      astEdgeModel: buildModel(edges, (query) => {
+        edgeQueries.push(query);
+        coverage.activeStorageRoot = newStorageRoot;
+      }),
+    },
+  );
+  assert.deepEqual(edgeQueries, [
+    { root: oldStorageRoot, type: 'CALLS', fromSymbolId: { $in: ['A'] } },
+    { root: oldStorageRoot, type: 'CALLS', fromSymbolId: { $in: ['B'] } },
+  ]);
+  assert.deepEqual(
+    result.nodes.map((node) => node.symbolId),
+    ['A', 'B', 'C'],
+  );
+  assert.ok(
+    [...result.nodes, ...result.edges].every((row) => row.root === root),
+  );
 });
 
 test('tool service module imports mapping preserves shape', async () => {

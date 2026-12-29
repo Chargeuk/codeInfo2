@@ -10,6 +10,12 @@ export interface AstCoverage {
   skippedFileCount: number;
   failedFileCount: number;
   lastIndexedAt: Date;
+  activeStorageRoot?: string;
+  buildingStorageRoot?: string;
+  buildingRunId?: string;
+  rebuildRequired?: boolean;
+  retiredStorageRoots?: string[];
+  privateBuildOnly?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -23,6 +29,12 @@ const astCoverageSchema = new Schema<AstCoverage>(
     skippedFileCount: { type: Number, required: true },
     failedFileCount: { type: Number, required: true },
     lastIndexedAt: { type: Date, required: true },
+    activeStorageRoot: String,
+    buildingStorageRoot: String,
+    buildingRunId: String,
+    rebuildRequired: Boolean,
+    retiredStorageRoots: { type: [String], default: undefined },
+    privateBuildOnly: Boolean,
   },
   {
     timestamps: true,

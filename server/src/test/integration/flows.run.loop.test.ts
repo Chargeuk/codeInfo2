@@ -53,6 +53,7 @@ import {
   __resetFlowServiceDepsForTests,
   __setFlowServiceDepsForTests,
   startFlowRun,
+  stopFlowRun,
 } from '../../flows/service.js';
 import type { ListReposResult, RepoEntry } from '../../lmstudio/toolService.js';
 import { query } from '../../logStore.js';
@@ -5934,6 +5935,98 @@ test('shared decision seam follows valid script-driven continue branch through h
   );
 });
 
+test('whole-story proof stops an unresolved zero-check task before another iteration', async () => {
+  const events: string[] = [];
+  let planFile = '';
+  let fixtureRoot = '';
+  const plan = [
+    '### Task 4. Final validation', '', '- Task Status: `__in_progress__`', '',
+    '#### Subtasks', '', '#### Testing', '', '#### Implementation Notes', '',
+    '- Remaining proof is unresolved.', '',
+  ].join('\n');
+  await withFlowServer(
+    (message) => {
+      if (message.includes('Prepare this proof invocation')) events.push('prepare');
+      else if (message.includes('READ ONLY loop control')) {
+        events.push('completion:no');
+        return '{"answer":"no"}';
+      } else if (message.includes('Own orchestration for at most one task')) {
+        events.push('work');
+        assert.match(message, /whether checked or unchecked/u);
+      } else if (message.includes('Reconcile the originally bound task')) events.push('reconcile');
+      else if (message.includes('Attempt a normal non-force push')) events.push('publish');
+      else if (message.includes('assess the just-bound task')) {
+        events.push('halt:no');
+        return '{"answer":"no"}';
+      } else if (message.includes('Use the final task guidance')) events.push('manual');
+      else throw new Error(`Unexpected flow prompt: ${message}`);
+      return 'Simulated agent action complete.';
+    },
+    async ({ baseUrl, wsUrl, tmpDir }) => {
+      fixtureRoot = tmpDir;
+      planFile = path.join(tmpDir, 'planning/0000123-story.md');
+      await fs.mkdir(path.dirname(planFile), { recursive: true });
+      await fs.mkdir(path.join(tmpDir, 'codeInfoStatus/flow-state'), { recursive: true });
+      await fs.writeFile(planFile, plan);
+      await fs.writeFile(path.join(tmpDir, 'codeInfoStatus/flow-state/current-plan.json'),
+        JSON.stringify({ plan_path: 'planning/0000123-story.md', additional_repositories: [] }));
+      await fs.copyFile(path.join(repoRoot, 'flows/local_whole_story_proof.json'),
+        path.join(tmpDir, 'local_whole_story_proof.json'));
+      await fs.mkdir(path.join(tmpDir, 'codeinfo_markdown'), { recursive: true });
+      await fs.copyFile(path.join(repoRoot, 'codeinfo_markdown/commit_attempt_push.md'),
+        path.join(tmpDir, 'codeinfo_markdown/commit_attempt_push.md'));
+      const conversationId = `zero-check-proof-${path.basename(tmpDir)}`;
+      __setMarkdownFileResolverDepsForTests({ listIngestedRepositories: () => listHarnessRepo(tmpDir) });
+      __setFlowServiceDepsForTests({
+        runReingestRepository: async ({ sourceId }) => {
+          assert.equal(sourceId, tmpDir);
+          events.push('reingest');
+          return { ok: true, value: { status: 'completed', operation: 'reembed', runId: 'zero-proof',
+            sourceId: sourceId ?? tmpDir, resolvedRepositoryId: path.basename(tmpDir),
+            completionMode: 'reingested', durationMs: 1, files: 1, chunks: 1, embedded: 1, errorCode: null } };
+        },
+      });
+      let passed = false;
+      try {
+        await subscribeConversationAndWaitReady({ ws: wsUrl, conversationId });
+        await supertest(baseUrl).post('/flows/local_whole_story_proof/run')
+          .send({ conversationId, working_folder: tmpDir }).expect(202);
+        await waitForTestCondition(async () => {
+          const result = await supertest(baseUrl).get(`/flows/runs/${conversationId}`).expect(200);
+          return result.body.terminal === true;
+        }, { timeoutMs: resolveConfiguredTestTimeoutMs(10000), description: 'zero-check proof to stop' });
+        const result = await supertest(baseUrl).get(`/flows/runs/${conversationId}`).expect(200);
+        assert.equal(result.body.status, 'stopped');
+        assert.equal(events.filter((event) => event === 'work').length, 1);
+        assert.equal(events.includes('manual'), false);
+        assert.equal(await fs.readFile(planFile, 'utf8'), plan);
+        passed = true;
+      } finally {
+        try {
+          try {
+            if (!passed) await stopFlowRun(conversationId);
+          } finally {
+            await cleanupConversationRuntime(conversationId, ...getAgentConversationIds(conversationId, [
+              'planning_agent_lite:planner_lite', 'research_agent:whole_story_researcher',
+              'manual_testing_agent:whole_story_manual_tester', 'loop_control_agent:whole_story_proof_controller',
+            ]), ...getLoopContinueAgentConversationIds(conversationId));
+          }
+        } finally {
+          __resetMarkdownFileResolverDepsForTests();
+          __resetFlowServiceDepsForTests();
+        }
+      }
+    },
+    {
+      registerTmpDirAsRepo: true,
+      listIngestedRepositoriesFn: async () => ({
+        repos: [{ ...buildHarnessRepoEntry(fixtureRoot), lastIngestAt: '2026-01-01T00:00:00.000Z' }],
+        lockedModelId: null,
+      }),
+    },
+  );
+});
+
 test('whole-story proof routes a reopened final task through the shared flow', async () => {
   const events: string[] = [];
   let planFile = '';
@@ -6002,6 +6095,8 @@ test('whole-story proof routes a reopened final task through the shared flow', a
         return JSON.stringify({ answer: complete ? 'yes' : 'no' });
       } else if (message.includes('Own orchestration for at most one task')) {
         events.push('work');
+        assert.match(message, /whether checked or unchecked/u);
+        assert.match(message, /resume and reopened\/repair paths/u);
         assert.equal(status().selected_task.number, 2);
         workCount += 1;
       } else if (message.includes('Reconcile the originally bound task')) {

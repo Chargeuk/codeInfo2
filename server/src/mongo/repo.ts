@@ -4,6 +4,11 @@ import { sanitizeConversationFlagsForProvider } from '../chat/agentFlags.js';
 import type { FlowResumeState } from '../flows/flowState.js';
 import { append } from '../logStore.js';
 import { baseLogger } from '../logger.js';
+import {
+  isPrivateAstStorageRoot,
+  publishedAstStorageRoot,
+  readAstSnapshot,
+} from './astBuild.js';
 import { AstCoverageModel } from './astCoverage.js';
 import { AstEdgeModel } from './astEdge.js';
 import { AstModuleImportModel } from './astModuleImport.js';
@@ -1002,6 +1007,8 @@ export type AstCoverageRecord = {
 };
 
 function logAstUpsert(root: string) {
+  // Ingestion reports throttled progress for private writes at the real root.
+  if (isPrivateAstStorageRoot(root)) return;
   const timestamp = new Date().toISOString();
   append({
     level: 'info',
@@ -1035,23 +1042,25 @@ export async function listAstSymbolsByRoot(
 ): Promise<AstSymbolRecord[] | null> {
   if (mongoose.connection.readyState !== 1) return null;
 
-  const docs = (await AstSymbolModel.find({ root })
-    .select({
-      _id: 0,
-      root: 1,
-      relPath: 1,
-      fileHash: 1,
-      language: 1,
-      kind: 1,
-      name: 1,
-      range: 1,
-      container: 1,
-      symbolId: 1,
-    })
-    .lean()
-    .exec()) as AstSymbolRecord[];
-
-  return docs;
+  return listPublishedAstRecords(
+    root,
+    async (storageRoot) =>
+      (await AstSymbolModel.find({ root: storageRoot })
+        .select({
+          _id: 0,
+          root: 1,
+          relPath: 1,
+          fileHash: 1,
+          language: 1,
+          kind: 1,
+          name: 1,
+          range: 1,
+          container: 1,
+          symbolId: 1,
+        })
+        .lean()
+        .exec()) as AstSymbolRecord[],
+  );
 }
 
 export async function listAstEdgesByRoot(
@@ -1059,20 +1068,22 @@ export async function listAstEdgesByRoot(
 ): Promise<AstEdgeRecord[] | null> {
   if (mongoose.connection.readyState !== 1) return null;
 
-  const docs = (await AstEdgeModel.find({ root })
-    .select({
-      _id: 0,
-      root: 1,
-      relPath: 1,
-      fileHash: 1,
-      fromSymbolId: 1,
-      toSymbolId: 1,
-      type: 1,
-    })
-    .lean()
-    .exec()) as AstEdgeRecord[];
-
-  return docs;
+  return listPublishedAstRecords(
+    root,
+    async (storageRoot) =>
+      (await AstEdgeModel.find({ root: storageRoot })
+        .select({
+          _id: 0,
+          root: 1,
+          relPath: 1,
+          fileHash: 1,
+          fromSymbolId: 1,
+          toSymbolId: 1,
+          type: 1,
+        })
+        .lean()
+        .exec()) as AstEdgeRecord[],
+  );
 }
 
 export async function listAstReferencesByRoot(
@@ -1080,21 +1091,23 @@ export async function listAstReferencesByRoot(
 ): Promise<AstReferenceRecord[] | null> {
   if (mongoose.connection.readyState !== 1) return null;
 
-  const docs = (await AstReferenceModel.find({ root })
-    .select({
-      _id: 0,
-      root: 1,
-      relPath: 1,
-      fileHash: 1,
-      symbolId: 1,
-      name: 1,
-      kind: 1,
-      range: 1,
-    })
-    .lean()
-    .exec()) as AstReferenceRecord[];
-
-  return docs;
+  return listPublishedAstRecords(
+    root,
+    async (storageRoot) =>
+      (await AstReferenceModel.find({ root: storageRoot })
+        .select({
+          _id: 0,
+          root: 1,
+          relPath: 1,
+          fileHash: 1,
+          symbolId: 1,
+          name: 1,
+          kind: 1,
+          range: 1,
+        })
+        .lean()
+        .exec()) as AstReferenceRecord[],
+  );
 }
 
 export async function listAstModuleImportsByRoot(
@@ -1102,12 +1115,36 @@ export async function listAstModuleImportsByRoot(
 ): Promise<AstModuleImportRecord[] | null> {
   if (mongoose.connection.readyState !== 1) return null;
 
-  const docs = (await AstModuleImportModel.find({ root })
-    .select({ _id: 0, root: 1, relPath: 1, fileHash: 1, imports: 1 })
-    .lean()
-    .exec()) as AstModuleImportRecord[];
+  return listPublishedAstRecords(
+    root,
+    async (storageRoot) =>
+      (await AstModuleImportModel.find({ root: storageRoot })
+        .select({ _id: 0, root: 1, relPath: 1, fileHash: 1, imports: 1 })
+        .lean()
+        .exec()) as AstModuleImportRecord[],
+  );
+}
 
-  return docs;
+async function listPublishedAstRecords<T extends { root: string }>(
+  root: string,
+  read: (storageRoot: string) => Promise<T[]>,
+): Promise<T[]> {
+  if (isPrivateAstStorageRoot(root)) return [];
+  return readAstSnapshot(
+    async () => {
+      const coverage = await AstCoverageModel.findOne({ root })
+        .select({ _id: 0, activeStorageRoot: 1 })
+        .lean()
+        .exec();
+      return { storageRoot: publishedAstStorageRoot(root, coverage) };
+    },
+    async ({ storageRoot }) => {
+      const records = await read(storageRoot);
+      return storageRoot === root
+        ? records
+        : records.map((record) => ({ ...record, root }));
+    },
+  );
 }
 
 export async function listAstCoverageByRoot(
@@ -1115,7 +1152,10 @@ export async function listAstCoverageByRoot(
 ): Promise<AstCoverageRecord | null> {
   if (mongoose.connection.readyState !== 1) return null;
 
-  const doc = (await AstCoverageModel.findOne({ root })
+  const doc = (await AstCoverageModel.findOne({
+    root,
+    privateBuildOnly: { $ne: true },
+  })
     .select({
       _id: 0,
       root: 1,
@@ -1130,9 +1170,46 @@ export async function listAstCoverageByRoot(
   return doc ?? null;
 }
 
+export const AST_RECORD_WRITE_BATCH_SIZE = 1000;
+export const AST_IMPORT_WRITE_BATCH_SIZE = 500;
+
+export type MongoUpsertBatchTiming = {
+  operationCount: number;
+  preparationMs: number;
+  bulkWriteMs: number;
+};
+
+async function writeUpsertBatches<Row, Operation>(
+  rows: Row[],
+  size: number,
+  toOperation: (row: Row) => Operation,
+  write: (operations: Operation[]) => Promise<{
+    matchedCount: number;
+    upsertedCount: number;
+  }>,
+  onBatch?: (timing: MongoUpsertBatchTiming) => void,
+) {
+  // Build operations just before sending each batch to bound temporary memory.
+  for (let index = 0; index < rows.length; index += size) {
+    const preparationStarted = performance.now();
+    const operations = rows.slice(index, index + size).map(toOperation);
+    const writeStarted = performance.now();
+    const result = await write(operations);
+    if (result.matchedCount + result.upsertedCount !== operations.length) {
+      throw new Error('Mongo bulk upsert did not apply every operation');
+    }
+    onBatch?.({
+      operationCount: operations.length,
+      preparationMs: writeStarted - preparationStarted,
+      bulkWriteMs: performance.now() - writeStarted,
+    });
+  }
+}
+
 export async function upsertAstSymbols(params: {
   root: string;
   symbols: AstSymbolRecord[];
+  onBatch?: (timing: MongoUpsertBatchTiming) => void;
 }): Promise<{ ok: true } | null> {
   if (mongoose.connection.readyState !== 1) return null;
 
@@ -1141,8 +1218,10 @@ export async function upsertAstSymbols(params: {
   const now = new Date();
   logAstUpsert(root);
 
-  await AstSymbolModel.bulkWrite(
-    symbols.map((symbol) => ({
+  await writeUpsertBatches(
+    symbols,
+    AST_RECORD_WRITE_BATCH_SIZE,
+    (symbol) => ({
       updateOne: {
         filter: { root, symbolId: symbol.symbolId },
         update: {
@@ -1160,8 +1239,9 @@ export async function upsertAstSymbols(params: {
         },
         upsert: true,
       },
-    })),
-    { ordered: false },
+    }),
+    (operations) => AstSymbolModel.bulkWrite(operations, { ordered: false }),
+    params.onBatch,
   );
 
   return { ok: true };
@@ -1170,6 +1250,7 @@ export async function upsertAstSymbols(params: {
 export async function upsertAstEdges(params: {
   root: string;
   edges: AstEdgeRecord[];
+  onBatch?: (timing: MongoUpsertBatchTiming) => void;
 }): Promise<{ ok: true } | null> {
   if (mongoose.connection.readyState !== 1) return null;
 
@@ -1178,8 +1259,10 @@ export async function upsertAstEdges(params: {
   const now = new Date();
   logAstUpsert(root);
 
-  await AstEdgeModel.bulkWrite(
-    edges.map((edge) => ({
+  await writeUpsertBatches(
+    edges,
+    AST_RECORD_WRITE_BATCH_SIZE,
+    (edge) => ({
       updateOne: {
         filter: {
           root,
@@ -1194,8 +1277,9 @@ export async function upsertAstEdges(params: {
         },
         upsert: true,
       },
-    })),
-    { ordered: false },
+    }),
+    (operations) => AstEdgeModel.bulkWrite(operations, { ordered: false }),
+    params.onBatch,
   );
 
   return { ok: true };
@@ -1204,6 +1288,7 @@ export async function upsertAstEdges(params: {
 export async function upsertAstReferences(params: {
   root: string;
   references: AstReferenceRecord[];
+  onBatch?: (timing: MongoUpsertBatchTiming) => void;
 }): Promise<{ ok: true } | null> {
   if (mongoose.connection.readyState !== 1) return null;
 
@@ -1212,8 +1297,10 @@ export async function upsertAstReferences(params: {
   const now = new Date();
   logAstUpsert(root);
 
-  await AstReferenceModel.bulkWrite(
-    references.map((reference) => {
+  await writeUpsertBatches(
+    references,
+    AST_RECORD_WRITE_BATCH_SIZE,
+    (reference) => {
       const filter: Record<string, unknown> = {
         root,
         relPath: reference.relPath,
@@ -1237,8 +1324,9 @@ export async function upsertAstReferences(params: {
           upsert: true,
         },
       };
-    }),
-    { ordered: false },
+    },
+    (operations) => AstReferenceModel.bulkWrite(operations, { ordered: false }),
+    params.onBatch,
   );
 
   return { ok: true };
@@ -1247,6 +1335,7 @@ export async function upsertAstReferences(params: {
 export async function upsertAstModuleImports(params: {
   root: string;
   modules: AstModuleImportRecord[];
+  onBatch?: (timing: MongoUpsertBatchTiming) => void;
 }): Promise<{ ok: true } | null> {
   if (mongoose.connection.readyState !== 1) return null;
 
@@ -1254,8 +1343,10 @@ export async function upsertAstModuleImports(params: {
   if (modules.length === 0) return { ok: true };
   const now = new Date();
 
-  await AstModuleImportModel.bulkWrite(
-    modules.map((moduleImport) => ({
+  await writeUpsertBatches(
+    modules,
+    AST_IMPORT_WRITE_BATCH_SIZE,
+    (moduleImport) => ({
       updateOne: {
         filter: {
           root,
@@ -1268,8 +1359,10 @@ export async function upsertAstModuleImports(params: {
         },
         upsert: true,
       },
-    })),
-    { ordered: false },
+    }),
+    (operations) =>
+      AstModuleImportModel.bulkWrite(operations, { ordered: false }),
+    params.onBatch,
   );
 
   return { ok: true };
@@ -1524,6 +1617,7 @@ export async function deleteAstModuleImportsByRelPaths(params: {
 export async function upsertIngestFiles(params: {
   root: string;
   files: IngestFileIndexRow[];
+  onBatch?: (timing: MongoUpsertBatchTiming) => void;
 }): Promise<{ ok: true } | null> {
   // Avoid Mongoose buffering timeouts when Mongo is unavailable (tests and degraded runtime).
   if (mongoose.connection.readyState !== 1) return null;
@@ -1532,8 +1626,10 @@ export async function upsertIngestFiles(params: {
   if (files.length === 0) return { ok: true };
   const now = new Date();
 
-  await IngestFileModel.bulkWrite(
-    files.map((file) => ({
+  await writeUpsertBatches(
+    files,
+    AST_RECORD_WRITE_BATCH_SIZE,
+    (file) => ({
       updateOne: {
         filter: { root, relPath: file.relPath },
         update: {
@@ -1542,8 +1638,9 @@ export async function upsertIngestFiles(params: {
         },
         upsert: true,
       },
-    })),
-    { ordered: false },
+    }),
+    (operations) => IngestFileModel.bulkWrite(operations, { ordered: false }),
+    params.onBatch,
   );
 
   return { ok: true };

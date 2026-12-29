@@ -24,6 +24,7 @@ import {
   startIngest,
   waitForQueueRequestTerminalStatus,
 } from '../../ingest/ingestJob.js';
+import { AstCoverageModel } from '../../mongo/astCoverage.js';
 import { IngestFileModel } from '../../mongo/ingestFile.js';
 import {
   createQueueRequest,
@@ -34,6 +35,11 @@ import {
   waitForIngestRuntimeIdle,
 } from './ingest-queue-runtime.helpers.js';
 installQueueRuntimeTestHooks();
+test.beforeEach(() => {
+  mock.method(AstCoverageModel, 'findOne', () => ({
+    lean: () => ({ exec: async () => null }),
+  }));
+});
 function buildIngestDeps() {
   return {
     baseUrl: 'http://lmstudio.local',
@@ -617,13 +623,15 @@ test('queue-managed finalization fails closed when replay barrier persistence fa
       throw new Error('expected captured run task before execution');
     }
     const executeScheduledTask = scheduledTask as () => void;
+    const statusPromise = waitForQueueManagedTerminalStatus('12');
     executeScheduledTask();
-    const status = await waitForQueueManagedTerminalStatus('12');
+    const status = await statusPromise;
     assert.equal(status.state, 'error');
     assert.equal(
       status.lastError?.includes('non-replayable barrier write failed'),
       true,
     );
+    await waitForIngestRuntimeIdle();
     assert.deepEqual(events, [
       `barrier-failed:${runId}:12`,
       `barrier-failed:${runId}:12`,

@@ -53,7 +53,8 @@ class LocalReviewFlowTests(unittest.TestCase):
         self.assertEqual(values["review_groups"][0]["flowNames"], ["pr_agent_review"])
         self.assertEqual([reset, reply], old[3]["steps"][1:3])
         for evidence in ("pr_review_batch:local_review_batch", "pr_target_reviews:",
-                         "exact current-batch", "exact pushed HEAD", "source or test Git commit"):
+                         "exact current-batch", "exact pushed HEAD", "source or test Git commit",
+                         "one same-head gates-only pass", "no request, push or description refresh"):
             self.assertIn(evidence, decision["question"])
         text = json.dumps(closeout)
         for evidence in ("local_review_closeout.md", "record_review_cycle_outcome.py",
@@ -118,8 +119,16 @@ class LocalReviewFlowTests(unittest.TestCase):
         gate, reset, loop = repair["steps"]
         self.assertEqual(gate["type"], "break")
         self.assertEqual(gate["breakOn"], "yes")
-        for phrase in ("accepted actionable review survivors", "actionable attributable automated failures",
-                       "partial or unavailable coverage"):
+        self.assertTrue(gate["breakOnFailure"])
+        self.assertNotIn("continueOnFailure", gate)
+        self.assertNotIn("continueOnInvalidResponse", gate)
+        for phrase in ("scheduler-assigned batch directory", "immutable batch-launch.md",
+                       "codeInfoTmp/reviews/<review_wave_id>-parallel-automated.json",
+                       "recover missing or imperfect evidence", "assigned candidate identities",
+                       "Answer no only on positive evidence", "accepted actionable review survivor",
+                       "independently attributable actionable failure", "permitted automated check",
+                       "either branch even when the other is incomplete",
+                       "does not authorize repair or imply a pass", "never resurrect removed findings"):
             self.assertIn(phrase, gate["question"])
         self.assertEqual(reset["agentType"], "research_agent")
         coordinator, publish, reingest, stop = loop["steps"]
@@ -192,6 +201,25 @@ class LocalReviewFlowTests(unittest.TestCase):
         self.assertIn("no-safe-progress", halt["question"])
         self.assertNotIn("breakOnFailure", halt)
         self.assertNotIn("continueOnInvalidResponse", halt)
+        no_checks, = manual_if["else"]
+        self.assertEqual(no_checks["decisionScript"], "scripts/flow_control/check_open_task_without_checks.py")
+        self.assertTrue(no_checks["haltFlow"])
+        self.assertTrue(no_checks["breakOnFailure"])
+
+    def test_task_pickup_reconciles_excluded_and_mixed_work_on_each_iteration(self):
+        proof = flow("local_whole_story_proof")["steps"]
+        loop = labeled(proof, "Whole-story task loop")
+        pickup = json.dumps(labeled(loop["steps"], "Implement and prove one task"))
+        for phrase in ("resume and reopened/repair paths", "whether checked or unchecked",
+                       "human component of mixed items", "retaining agent work and its evidence",
+                       "reread the normalized plan", "select_current_task.py",
+                       "settled as inapplicable", "no proof pass"):
+            self.assertIn(phrase, pickup)
+        prepare = json.dumps(proof[1])
+        self.assertIn("Do not create or reopen human-dependent tasks", prepare)
+        self.assertIn("do not create a final task solely for excluded proof", prepare)
+        self.assertIn("reset only Testing checks whose evidence is verified stale", prepare)
+        self.assertIn("durable blocker convention", json.dumps(loop["steps"][3]))
 
     def test_proof_completion_and_manual_transition(self):
         loop = labeled(flow("local_whole_story_proof")["steps"], "Whole-story task loop")
@@ -207,12 +235,12 @@ class LocalReviewFlowTests(unittest.TestCase):
             self.assertNotIn("decisionScript", decision)
             self.assertNotIn("breakOnFailure", decision)
             self.assertNotIn("continueOnFailure", decision)
-        self.assertNotIn("else", manual_if)
+        self.assertEqual(manual_if["else"][0]["type"], "break")
         manual, = manual_if["then"]
         self.assertEqual(manual["agentType"], "manual_testing_agent")
         text = json.dumps(manual)
         for phrase in ("final task guidance", "same final task as __in_progress__",
-                       "uncheck every Testing checkbox", "preserving notes",
+                       "reset only Testing checks verified stale", "preserving still-applicable evidence and notes",
                        "regression-test subtasks", "do not edit code",
                        "clean manual pass leave tasks complete",
                        "authorized exclusions and human-only scenarios separately",
@@ -241,6 +269,27 @@ class LocalReviewFlowTests(unittest.TestCase):
                     "actual successful applicable automated validation", "never retry an unchanged failure",
                 ):
                     self.assertIn(evidence, round_question)
+
+    def test_rounds_require_attributable_fixes_against_reviewed_candidate(self):
+        local = flow("local_review_current_plan")["steps"]
+        decisions = [labeled(local, phase + " Local Review")["steps"][1]
+                     for phase in ("Standard", "Deep")]
+        decisions.append(flow("pr_review_current_plan")["steps"][3]["steps"][-1])
+        for decision in decisions:
+            with self.subTest(identifier=decision["identifier"]):
+                self.assertTrue(decision["breakOnFailure"])
+                for phrase in ("fresh Git HEAD and source/test changes against the exact reviewed candidate",
+                               "Git history and diffs", "attributable repair evidence",
+                               "verified committed source or test fix", "remains in the current candidate",
+                               "plan-only administrative or evidence commits alone never justify another round",
+                               "intervening plan-only commits", "exact-head review",
+                               "preserve that coverage limit"):
+                    self.assertIn(phrase, decision["question"])
+
+    def test_shared_delegation_forwards_freshness_per_invocation(self):
+        shared = (ROOT / "codeinfo_markdown/codeinfo2_implement_story/shared.md").read_text()
+        for phrase in ("every agent-created assignment and follow-up", "during this invocation"):
+            self.assertIn(phrase, shared)
 
     def test_reviewer_groups(self):
         steps = flow("local_review_current_plan")["steps"]

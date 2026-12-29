@@ -54,10 +54,9 @@
           "label": "Skip Repair When Neither Branch Has Actionable Work",
           "agentType": "loop_control_agent",
           "identifier": "local_batch_controller",
-          "question": "Read the assigned exact batch disposition and matching automated result and child outcomes. Return exact JSON only: {\"answer\":\"yes\"} or {\"answer\":\"no\"}. Answer yes only when trustworthy evidence establishes zero accepted actionable review survivors and zero actionable attributable automated failures, including a deliberately disabled automated branch. Otherwise answer no; preserve partial or unavailable coverage and never treat uncertainty as a pass or resurrect removed findings.",
+          "question": "Read and apply $CODEINFO_ROOT/codeinfo_markdown/shared/review-artifact-handoff.md. Use the scheduler-assigned batch directory, plan, immutable batch-launch.md, snapshot, disposition and applicable gates, and only the matching codeInfoTmp/reviews/<review_wave_id>-parallel-automated.json. Verify wave, cycle, target hash and assigned candidate identities; recover missing or imperfect evidence best effort from attributable child terminal outcomes and other trustworthy assigned batch evidence. Return exact JSON only: {\"answer\":\"yes\"} or {\"answer\":\"no\"}. Answer no only on positive evidence of an accepted actionable review survivor or an independently attributable actionable failure of a permitted automated check on the assigned candidate. Preserve valid actionable work from either branch even when the other is incomplete. Otherwise answer yes to skip repair; incomplete, partial, unavailable or disabled coverage alone does not authorize repair or imply a pass. Preserve limitations for the outcome, never resurrect removed findings or invent attribution.",
           "breakOn": "yes",
-          "continueOnFailure": true,
-          "continueOnInvalidResponse": true
+          "breakOnFailure": true
         },
         {
           "type": "reset",

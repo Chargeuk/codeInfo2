@@ -7151,8 +7151,13 @@ async function runFlowUnlocked(params: {
       },
     ) => Promise<void>;
   }): Promise<FlowInstructionResult> => {
+    const instruction = params.flowPath[0]?.startsWith(
+      'codeinfo2_implement_story@',
+    )
+      ? `${instructionParams.instruction}\n\nFresh evidence\nOther agents may have changed files or evidence without your knowledge. Your previous understanding may be incorrect. When depending on mutable state, use tools in THIS invocation to reread relevant files and recheck current values. Do this even for identical instructions. Repeat after delegated changes. Respect your scope and assigned pinned candidates. Never repeat tests or side effects merely to refresh.`
+      : instructionParams.instruction;
     const effectiveInstruction = prependAssignedReviewContext(
-      appendGitHubReviewExecutionAuthority(instructionParams.instruction),
+      appendGitHubReviewExecutionAuthority(instruction),
       assignedReviewInput(),
     );
     const agent = agentByName.get(instructionParams.agentType);

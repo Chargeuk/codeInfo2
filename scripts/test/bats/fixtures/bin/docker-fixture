@@ -46,6 +46,9 @@ case "${1:-}" in
     if [ -n "${CODEINFO_HOST_BROWSER_GENERATION:-}" ] && [ -n "${CODEINFO_TEST_DOCKER_FIXTURE_LOG:-}" ]; then
       printf 'host_browser_generation=%s\n' "${CODEINFO_HOST_BROWSER_GENERATION}" >>"${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
     fi
+    if [ -n "${CHROME_REMOTE_DEBUG_PORT:-}" ] && [ -n "${CODEINFO_TEST_DOCKER_FIXTURE_LOG:-}" ]; then
+      printf 'chrome_remote_debug_port=%s\n' "${CHROME_REMOTE_DEBUG_PORT}" >>"${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    fi
     shift
     compose_args=" $* "
     if [[ "${compose_args}" == *" config --environment "* ]]; then
@@ -82,6 +85,17 @@ case "${1:-}" in
     if [[ "${run_args}" == *"--name codeinfo2-host-browser-probe-"* ]]; then
       printf '%s' "${CODEINFO_TEST_DOCKER_RUN_STDOUT:-24876}"
       exit "${CODEINFO_TEST_DOCKER_RUN_EXIT_CODE:-0}"
+    fi
+    if [[ "${run_args}" == *" --pull never "* ]] && [[ "${run_args}" == *" --network host "* ]]; then
+      if [ -n "${CODEINFO_TEST_RELAY_PORT_EXIT_CODE:-}" ]; then
+        exit "${CODEINFO_TEST_RELAY_PORT_EXIT_CODE}"
+      fi
+      while [ "$#" -gt 0 ] && [ "$1" != "-e" ]; do shift; done
+      shift
+      probe_script="$1"
+      shift
+      NODE_OPTIONS="--require=$(dirname "$0")/relay-port-probe.cjs" node -e "${probe_script}" "$@"
+      exit $?
     fi
     if [[ "${run_args}" != *" --network host "* ]] || [[ "${run_args}" != *" --entrypoint node "* ]]; then
       printf '%s\n' "${CODEINFO_TEST_DOCKER_RUN_STDOUT:-fake docker run}"

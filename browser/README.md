@@ -57,6 +57,21 @@ stack is running, run `npm run compose:down` and then `npm run compose:up` so
 the containers mount the new state file; this preserves volumes. Stop the
 helper with Ctrl+C after the stack is down.
 
+Host rendering is intended for normal stack startup through the Compose
+wrapper. On main stack startup, the wrapper selects an available loopback
+relay port from `2900`–`2999`; local startup keeps port `9222`, and the helper
+stays on `24876` unless configured otherwise. The server's
+`CHROME_REMOTE_DEBUG_PORT` is the selected port used by the main manual agents
+and Playwright MCP. To see it in the running main server, run:
+
+```sh
+bash ./scripts/docker-compose-with-env.sh --env-file server/.env --env-file server/.env.local exec server printenv CHROME_REMOTE_DEBUG_PORT
+```
+
+Standalone Playwright runs use their bundled Chromium. The wrapper leaves
+implicit user-defined Compose file selections intact. Host rendering does not
+change CPU or NVIDIA rendering modes.
+
 For Docker running on the same host, the default loopback address is used. If
 the containers must reach the host through another interface, set
 `CODEINFO_HOST_BROWSER_ADDRESS` in the repository-root `.env.local` to the

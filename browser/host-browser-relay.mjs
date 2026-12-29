@@ -35,7 +35,7 @@ function route(url) {
     target = target.slice('/playwright'.length);
   }
   if (
-    !/^\/(?:json(?:\/(?:version|list|new|activate|close))?\/?(?:[?].*)?|devtools\/(?:browser|page)\/[a-zA-Z0-9-]+(?:[?].*)?)$/.test(
+    !/^\/(?:json(?:(?:\/(?:version|list|new))?\/?|\/(?:activate|close)\/[a-zA-Z0-9-]+)(?:[?].*)?|devtools\/(?:browser|page)\/[a-zA-Z0-9-]+(?:[?].*)?)$/.test(
       target,
     )
   )
@@ -77,7 +77,7 @@ function rewrite(value, info) {
 }
 function options(info, state, method, headers = {}) {
   return {
-    hostname: endpoint.hostname,
+    hostname: endpoint.hostname.replace(/^\[|\]$/g, ''),
     port: endpoint.port || state.port,
     method,
     path: `${info.prefix}${info.target}`,
@@ -111,12 +111,16 @@ const server = http.createServer(async (req, res) => {
         response.on('aborted', () => res.destroy());
         response.on('end', () => {
           let body = Buffer.concat(chunks);
-          try {
-            body = Buffer.from(JSON.stringify(rewrite(JSON.parse(body), info)));
-          } catch {
-            if (response.headers['content-type']?.includes('json')) {
-              res.writeHead(502).end();
-              return;
+          if (!/^\/json\/(?:activate|close)\//.test(info.target)) {
+            try {
+              body = Buffer.from(
+                JSON.stringify(rewrite(JSON.parse(body), info)),
+              );
+            } catch {
+              if (response.headers['content-type']?.includes('json')) {
+                res.writeHead(502).end();
+                return;
+              }
             }
           }
           res.writeHead(response.statusCode || 502, {

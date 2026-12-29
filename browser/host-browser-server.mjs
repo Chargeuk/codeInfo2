@@ -26,7 +26,7 @@ function route(url) {
   const match = /^\/(main|local)\/(devtools|playwright)(\/.*)$/.exec(url || '');
   if (
     !match ||
-    !/^\/(?:json(?:\/(?:version|list|new|activate|close))?\/?(?:[?].*)?|devtools\/(?:browser|page)\/[a-zA-Z0-9-]+(?:[?].*)?)$/.test(
+    !/^\/(?:json(?:(?:\/(?:version|list|new))?\/?|\/(?:activate|close)\/[a-zA-Z0-9-]+)(?:[?].*)?|devtools\/(?:browser|page)\/[a-zA-Z0-9-]+(?:[?].*)?)$/.test(
       match[3],
     )
   )

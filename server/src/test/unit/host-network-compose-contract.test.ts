@@ -116,6 +116,10 @@ test('host-browser overlay is opt-in, read-only, and keeps Playwright MCP on the
   assert.match(overlay, /CODEINFO_BROWSER_RENDERER: host_browser/u);
   assert.match(
     overlay,
+    /CHROME_REMOTE_DEBUG_PORT: \$\{CHROME_REMOTE_DEBUG_PORT\}/u,
+  );
+  assert.match(
+    overlay,
     /CODEINFO_HOST_BROWSER_URL: \$\{CODEINFO_HOST_BROWSER_URL\}/u,
   );
   assert.match(
@@ -131,8 +135,12 @@ test('host-browser overlay is opt-in, read-only, and keeps Playwright MCP on the
   assert.match(overlay, /read_only: true/u);
   assert.match(overlay, /create_host_path: false/u);
   assert.match(
+    getServiceBlock(overlay, 'playwright-mcp'),
+    /depends_on:\s+server:\s+condition: service_healthy/u,
+  );
+  assert.match(
     overlay,
-    /PLAYWRIGHT_MCP_CDP_ENDPOINT: http:\/\/127\.0\.0\.1:9222\/playwright/u,
+    /PLAYWRIGHT_MCP_CDP_ENDPOINT: http:\/\/127\.0\.0\.1:\$\{CHROME_REMOTE_DEBUG_PORT\}\/playwright/u,
   );
   assert.match(
     entrypoint,

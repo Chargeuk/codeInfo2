@@ -145,6 +145,7 @@ resolve_docker_socket() {
 parse_compose_args() {
   COMPOSE_FILES=()
   COMPOSE_FILE_EXPLICIT=0
+  COMPOSE_BASE_ADDED=0
   COMPOSE_PROJECT_DIRECTORY=""
   COMPOSE_OPTIONS=()
   COMPOSE_SUBCOMMAND=""
@@ -463,25 +464,7 @@ const values = Object.fromEntries(text.split(/\r?\n/).filter(l => l.includes("="
 process.stdout.write(JSON.stringify(Object.fromEntries(["CODEINFO_CODEX_SQLITE_VOLUME", "CODEINFO_CODEX_SQLITE_THREAD_HISTORY_SEED", "CODEINFO_CODEX_SQLITE_THREAD_HISTORY_SHA256", "CODEINFO_CODEX_SQLITE_STATE_SEED", "CODEINFO_CODEX_SQLITE_STATE_SHA256", "COMPOSE_FILE"].map(k => [k, values[k] || ""]))));
 });')"
   [ "$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).CODEINFO_CODEX_SQLITE_VOLUME)' "${selection}")" = "1" ] || return 0
-  # An implicit invocation may select E2E/custom files through dotenv instead.
-  if [ "${COMPOSE_FILE_EXPLICIT}" -eq 0 ] && [ -n "$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).COMPOSE_FILE)' "${selection}")" ]; then
-    return 0
-  fi
-  if [ "${COMPOSE_FILE_EXPLICIT}" -eq 0 ]; then
-    # Compose auto-discovers these names from its working directory. Adding -f
-    # would suppress overrides or replace a preferred custom base, so opt out.
-    # Names/order: compose-spec/compose-go cli/options.go Default*FileNames.
-    if ! node -e '
-const fs = require("node:fs"), path = require("node:path");
-const [repoRoot, projectDirectory] = process.argv.slice(1);
-const directory = path.resolve(projectDirectory || process.cwd());
-if (directory !== path.resolve(repoRoot)) process.exit(1);
-const bases = ["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"];
-const overrides = ["compose.override.yml", "compose.override.yaml", "docker-compose.override.yml", "docker-compose.override.yaml"];
-const selectedBase = bases.find(name => fs.existsSync(path.join(directory, name)));
-process.exit(selectedBase === "docker-compose.yml" && !overrides.some(name => fs.existsSync(path.join(directory, name))) ? 0 : 1);
-' "${repo_root}" "${COMPOSE_PROJECT_DIRECTORY}"; then return 0; fi
-  fi
+  implicit_compose_selection_safe "${repo_root}" "$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).COMPOSE_FILE)' "${selection}")" || return 0
   seed_file="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).CODEINFO_CODEX_SQLITE_THREAD_HISTORY_SEED)' "${selection}")"
   seed_hash="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).CODEINFO_CODEX_SQLITE_THREAD_HISTORY_SHA256)' "${selection}")"
   state_file="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).CODEINFO_CODEX_SQLITE_STATE_SEED)' "${selection}")"
@@ -507,7 +490,7 @@ process.exit(selectedBase === "docker-compose.yml" && !overrides.some(name => fs
         node "${repo_root}/scripts/codex-sqlite-volume.mjs" check-writers "${mount_descriptor}"
     fi
   fi
-  if [ "${COMPOSE_FILE_EXPLICIT}" -eq 0 ]; then COMPOSE_OPTIONS+=(-f "${COMPOSE_FILES[0]}"); fi
+  if [ "${COMPOSE_FILE_EXPLICIT}" -eq 0 ]; then COMPOSE_OPTIONS+=(-f "${COMPOSE_FILES[0]}"); COMPOSE_BASE_ADDED=1; fi
   COMPOSE_OPTIONS+=(-f "${repo_root}/docker-compose.codex-sqlite.yml")
   COMPOSE_FILES+=("${repo_root}/docker-compose.codex-sqlite.yml")
   if [ -n "${seed_file}" ]; then
@@ -520,6 +503,115 @@ process.exit(selectedBase === "docker-compose.yml" && !overrides.some(name => fs
   fi
   COMPOSE_FINAL_ARGS=("${COMPOSE_OPTIONS[@]}" "${COMPOSE_SUBCOMMAND}")
   if [ "${#COMPOSE_SUBCOMMAND_ARGS[@]}" -gt 0 ]; then COMPOSE_FINAL_ARGS+=("${COMPOSE_SUBCOMMAND_ARGS[@]}"); fi
+}
+
+# Shared implicit-discovery guard: adding -f must preserve Compose's selection.
+implicit_compose_selection_safe() {
+  local repo_root="$1" compose_file="$2"
+  [ "${COMPOSE_FILE_EXPLICIT}" -eq 0 ] || return 0
+  [ -z "${compose_file}" ] || return 1
+  # Names/order: compose-spec/compose-go cli/options.go Default*FileNames.
+  node -e '
+const fs = require("node:fs"), path = require("node:path");
+const [repoRoot, projectDirectory] = process.argv.slice(1);
+const directory = path.resolve(projectDirectory || process.cwd());
+if (directory !== path.resolve(repoRoot)) process.exit(1);
+const bases = ["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"];
+const overrides = ["compose.override.yml", "compose.override.yaml", "docker-compose.override.yml", "docker-compose.override.yaml"];
+const selectedBase = bases.find(name => fs.existsSync(path.join(directory, name)));
+process.exit(selectedBase === "docker-compose.yml" && !overrides.some(name => fs.existsSync(path.join(directory, name))) ? 0 : 1);
+' "${repo_root}" "${COMPOSE_PROJECT_DIRECTORY}"
+}
+
+host_browser_compose_selection_safe() {
+  local repo_root="$1" selected compose_file
+  selected="$(node -e 'process.stdout.write(require("node:path").resolve(process.argv[1]))' "${COMPOSE_FILES[0]}")"
+  case "${selected}" in
+    "${repo_root}/docker-compose.yml" | "${repo_root}/docker-compose.local.yml") ;;
+    *) return 1 ;;
+  esac
+  [ "${COMPOSE_FILE_EXPLICIT}" -eq 0 ] || return 0
+  compose_file="$(compose_config --environment | node -e '
+let text = ""; process.stdin.on("data", c => text += c); process.stdin.on("end", () => {
+  const line = text.split(/\r?\n/).find(line => line.startsWith("COMPOSE_FILE="));
+  if (line) process.stdout.write(line.slice("COMPOSE_FILE=".length));
+});')" || return 1
+  implicit_compose_selection_safe "${repo_root}" "${compose_file}"
+}
+
+# A Playwright-only invocation must keep its own Chromium, including --no-deps.
+host_browser_server_selected() {
+  local arg skip=0 targets=0 server=0 client=0
+  [ "${#COMPOSE_SUBCOMMAND_ARGS[@]}" -gt 0 ] || return 0
+  for arg in "${COMPOSE_SUBCOMMAND_ARGS[@]}"; do
+    if [ "${skip}" -eq 1 ]; then skip=0; continue; fi
+    case "${arg}" in
+      --no-deps) return 1 ;;
+      --scale | --pull | --wait-timeout | --timeout | -t | --attach | --no-attach | --exit-code-from) skip=1 ;;
+      -*) ;;
+      *) targets=1; [ "${arg}" != server ] || server=1; [ "${arg}" != client ] || client=1 ;;
+    esac
+  done
+  [ "${targets}" -eq 0 ] || [ "${server}" -eq 1 ] || [ "${client}" -eq 1 ]
+}
+
+# Bind every candidate in one host-network container; connection probes can miss
+# bound sockets that are not listening. Unexpected bind errors fail closed.
+select_host_browser_port() {
+  local image="$1" result status host_busy=""
+  # Docker Desktop has a separate VM namespace; also exclude ports bound on
+  # the macOS host when the wrapper runs there.
+  if [ "${HOST_OS}" = "Darwin" ] && [[ "${DOCKER_OPERATING_SYSTEM_LC}" == *"docker desktop"* ]]; then
+    if ! host_busy="$(node -e '
+const net = require("node:net");
+(async () => {
+  const busy = [];
+  for (let port = 2900; port <= 2999; port++) {
+    const free = await new Promise((resolve, reject) => {
+      const server = net.createServer();
+      server.once("error", error => error.code === "EADDRINUSE" ? resolve(false) : reject(error));
+      server.listen({host: "127.0.0.1", port, exclusive: true}, () => server.close(() => resolve(true)));
+    });
+    if (!free) busy.push(port);
+  }
+  process.stdout.write(busy.join(","));
+})().catch(() => { process.exitCode = 1; });
+')"; then
+      printf '%s\n' 'CODEINFO host-browser startup failed: cannot check loopback TCP ports on the Docker Desktop host.' >&2
+      return 1
+    fi
+  fi
+  set +e
+  result="$(docker_cmd run --rm --pull never --network host --entrypoint node "${image}" -e '
+const net = require("node:net");
+(async () => {
+  const busy = new Set((process.argv[1] || "").split(",").map(Number));
+  for (const port of [2923, ...Array.from({ length: 100 }, (_, i) => 2900 + i).filter(p => p !== 2923)]) {
+    if (busy.has(port)) continue;
+    const available = await new Promise((resolve, reject) => {
+      const server = net.createServer();
+      server.once("error", error => error.code === "EADDRINUSE" ? resolve(false) : reject(error));
+      server.listen({ host: "127.0.0.1", port, exclusive: true }, () => server.close(() => resolve(true)));
+    });
+    if (available) { process.stdout.write(String(port)); return; }
+  }
+  process.exitCode = 3;
+})().catch(() => { process.exitCode = 2; });
+' "${host_busy}" 2>&1)"
+  status=$?
+  set -e
+  if [ "${status}" -ne 0 ]; then
+    if [ "${status}" -eq 3 ]; then
+      printf '%s\n' 'CODEINFO host-browser startup failed: no free loopback TCP port in 2900..2999.' >&2
+    else
+      printf '%s\n' "CODEINFO host-browser startup failed: cannot check loopback TCP ports in the Docker host network (exit ${status})." >&2
+    fi
+    return 1
+  fi
+  case "${result}" in
+    29[0-9][0-9]) printf '%s' "${result}" ;;
+    *) printf '%s\n' 'CODEINFO host-browser startup failed: invalid port probe result.' >&2; return 1 ;;
+  esac
 }
 
 probe_host_browser_renderer() {
@@ -604,10 +696,15 @@ process.stdout.write(crypto.createHash("sha256").update(state.token).digest("hex
     printf '%s\n' 'Warning: host-browser state changed during startup; using CPU. Start the host-browser broker and retry.' >&2
     return 0
   fi
+  local relay_port=9222
+  if [ "${profile}" = "main" ]; then
+    relay_port="$(select_host_browser_port "${image}")" || return 1
+  fi
+  export CHROME_REMOTE_DEBUG_PORT="${relay_port}"
   export CODEINFO_HOST_BROWSER_URL="http://${host_authority}:${host_port}"
   export CODEINFO_HOST_BROWSER_SCOPE="${profile}"
   export CODEINFO_HOST_BROWSER_GENERATION="${host_generation}"
-  if [ "${COMPOSE_FILE_EXPLICIT}" -eq 0 ]; then COMPOSE_OPTIONS+=(-f "${COMPOSE_FILES[0]}"); fi
+  if [ "${COMPOSE_FILE_EXPLICIT}" -eq 0 ] && [ "${COMPOSE_BASE_ADDED}" -eq 0 ]; then COMPOSE_OPTIONS+=(-f "${COMPOSE_FILES[0]}"); fi
   local override="${repo_root}/docker-compose.host-browser.yml"
   COMPOSE_OPTIONS+=(-f "${override}")
   COMPOSE_FILES+=("${override}")
@@ -643,9 +740,14 @@ try {
   case "${renderer}" in
     "" | cpu) return 0 ;;
     host_browser)
+      host_browser_server_selected || return 0
+      if ! host_browser_compose_selection_safe "${repo_root}"; then
+        printf '%s\n' 'Warning: host-browser overlay skipped because Compose file selection is not the checked-in stack.' >&2
+        return 0
+      fi
       profile="$(compose_profile_for_files)"
       probe_host_browser_renderer "${repo_root}" "${profile}"
-      return 0
+      return $?
       ;;
     nvidia_wsl | nvidia_ubuntu) ;;
     *) printf '%s\n' 'Warning: unknown browser renderer selection; using CPU.' >&2; return 0 ;;

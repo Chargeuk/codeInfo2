@@ -3,6 +3,7 @@
 services:
   server:
     environment:
+      CHROME_REMOTE_DEBUG_PORT: ${CHROME_REMOTE_DEBUG_PORT}
       CODEINFO_BROWSER_RENDERER: host_browser
       CODEINFO_HOST_BROWSER_URL: ${CODEINFO_HOST_BROWSER_URL}
       CODEINFO_HOST_BROWSER_SCOPE: ${CODEINFO_HOST_BROWSER_SCOPE}
@@ -16,5 +17,8 @@ services:
           create_host_path: false
 
   playwright-mcp:
+    depends_on:
+      server:
+        condition: service_healthy
     environment:
-      PLAYWRIGHT_MCP_CDP_ENDPOINT: http://127.0.0.1:9222/playwright
+      PLAYWRIGHT_MCP_CDP_ENDPOINT: http://127.0.0.1:${CHROME_REMOTE_DEBUG_PORT}/playwright

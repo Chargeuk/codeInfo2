@@ -86,6 +86,39 @@ class DurableStoryBlockerTests(unittest.TestCase):
         self.assertFalse(status["review_settlement_complete"])
         self.assertEqual(self.wrapper(repo)["reason_code"], "story_complete")
 
+    def test_open_task_without_checks_halts_incomplete_without_mutation(self):
+        empty = ("### Task 2. Final validation\n\n"
+                 "- Task Status: `__in_progress__`\n\n"
+                 "#### Subtasks\n\n#### Testing\n\n"
+                 "#### Implementation Notes\n\n- Proof remains unresolved.\n")
+        repo = self.make_repo(self.task(status="__done__") + empty)
+        plan = repo / "planning/0000123-sample-story.md"
+        before = plan.read_bytes()
+        result = self.wrapper(repo, script="check_open_task_without_checks.py", answer="yes")
+        self.assertEqual(result["reason_code"], "open_task_without_checks")
+        self.assertEqual(result["details"]["task_number"], 2)
+        self.assertEqual(plan.read_bytes(), before)
+
+    def test_no_checks_stop_does_not_skip_real_open_work_or_completed_story(self):
+        for content in (self.task(), self.task(status="__done__"),
+                        self.task() + self.task(2, "__to_do__")):
+            with self.subTest(content=content):
+                repo = self.make_repo(content)
+                result = self.wrapper(repo, script="check_open_task_without_checks.py")
+                self.assertEqual(result["reason_code"], "other_task_work_or_complete")
+
+    def test_proof_guard_stops_for_durable_blockers_but_not_independent_work(self):
+        script = "check_open_task_without_checks.py"
+        blocked = self.make_repo(self.task(blocker=True) + self.task(2, "__to_do__", blocker=True))
+        result = self.wrapper(blocked, script=script, answer="yes")
+        self.assertEqual(result["reason_code"], "story_durably_blocked_after_repair")
+        independent = self.make_repo(self.task(blocker=True) + self.task(2, "__to_do__"))
+        result = self.wrapper(independent, script=script, answer="no")
+        self.assertEqual(result["reason_code"], "other_task_work_or_complete")
+        historical = self.make_repo(self.task(notes="- **RESOLVED ISSUE** Former blocker.\n"))
+        result = self.wrapper(historical, script=script, answer="no")
+        self.assertEqual(result["reason_code"], "other_task_work_or_complete")
+
     def test_no_blocker_and_historical_or_resolved_markers_continue(self):
         for notes in (
             "", "- **RESOLVED ISSUE** Former blocker.\n",

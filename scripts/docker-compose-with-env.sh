@@ -566,15 +566,21 @@ host_browser_server_selected() {
 # Bind every candidate in one host-network container; connection probes can miss
 # bound sockets that are not listening. Unexpected bind errors fail closed.
 select_host_browser_port() {
-  local image="$1" result status host_busy=""
+  local image="$1" profile="$2" result status host_busy="" low high preferred
+  case "${profile}" in
+    main) low=2900; high=2949; preferred=2923 ;;
+    local) low=2950; high=2999; preferred=2953 ;;
+    *) printf '%s\n' 'CODEINFO host-browser startup failed: invalid port probe profile.' >&2; return 1 ;;
+  esac
   # Docker Desktop has a separate VM namespace; also exclude ports bound on
   # the macOS host when the wrapper runs there.
   if [ "${HOST_OS}" = "Darwin" ] && [[ "${DOCKER_OPERATING_SYSTEM_LC}" == *"docker desktop"* ]]; then
     if ! host_busy="$(node -e '
 const net = require("node:net");
+const [low, high] = process.argv.slice(1).map(Number);
 (async () => {
   const busy = [];
-  for (let port = 2900; port <= 2999; port++) {
+  for (let port = low; port <= high; port++) {
     const free = await new Promise((resolve, reject) => {
       const server = net.createServer();
       server.once("error", error => error.code === "EADDRINUSE" ? resolve(false) : reject(error));
@@ -584,7 +590,7 @@ const net = require("node:net");
   }
   process.stdout.write(busy.join(","));
 })().catch(() => { process.exitCode = 1; });
-')"; then
+' "${low}" "${high}")"; then
       printf '%s\n' 'CODEINFO host-browser startup failed: cannot check loopback TCP ports on the Docker Desktop host.' >&2
       return 1
     fi
@@ -592,9 +598,11 @@ const net = require("node:net");
   set +e
   result="$(docker_cmd run --rm --pull never --network host --entrypoint node "${image}" -e '
 const net = require("node:net");
+const [hostBusy, lowValue, highValue, preferredValue] = process.argv.slice(1);
+const [low, high, preferred] = [lowValue, highValue, preferredValue].map(Number);
 (async () => {
-  const busy = new Set((process.argv[1] || "").split(",").map(Number));
-  for (const port of [2923, ...Array.from({ length: 100 }, (_, i) => 2900 + i).filter(p => p !== 2923)]) {
+  const busy = new Set((hostBusy || "").split(",").map(Number));
+  for (const port of [preferred, ...Array.from({ length: high - low + 1 }, (_, i) => low + i).filter(p => p !== preferred)]) {
     if (busy.has(port)) continue;
     const available = await new Promise((resolve, reject) => {
       const server = net.createServer();
@@ -605,19 +613,25 @@ const net = require("node:net");
   }
   process.exitCode = 3;
 })().catch(() => { process.exitCode = 2; });
-' "${host_busy}" 2>&1)"
+' "${host_busy}" "${low}" "${high}" "${preferred}" 2>&1)"
   status=$?
   set -e
   if [ "${status}" -ne 0 ]; then
     if [ "${status}" -eq 3 ]; then
-      printf '%s\n' 'CODEINFO host-browser startup failed: no free loopback TCP port in 2900..2999.' >&2
+      printf '%s\n' "CODEINFO host-browser startup failed: no free loopback TCP port in ${low}..${high}." >&2
     else
       printf '%s\n' "CODEINFO host-browser startup failed: cannot check loopback TCP ports in the Docker host network (exit ${status})." >&2
     fi
     return 1
   fi
   case "${result}" in
-    29[0-9][0-9]) printf '%s' "${result}" ;;
+    29[0-9][0-9])
+      if [ "${result}" -ge "${low}" ] && [ "${result}" -le "${high}" ]; then
+        printf '%s' "${result}"
+      else
+        printf '%s\n' 'CODEINFO host-browser startup failed: invalid port probe result.' >&2; return 1
+      fi
+      ;;
     *) printf '%s\n' 'CODEINFO host-browser startup failed: invalid port probe result.' >&2; return 1 ;;
   esac
 }
@@ -728,7 +742,7 @@ process.stdout.write(crypto.createHash("sha256").update(state.token).digest("hex
     return 0
   fi
   local relay_port
-  relay_port="$(select_host_browser_port "${image}")" || return 1
+  relay_port="$(select_host_browser_port "${image}" "${profile}")" || return 1
   if [ "${profile}" = "local" ]; then LOCAL_CHROME_REMOTE_DEBUG_PORT="${relay_port}"; fi
   export CHROME_REMOTE_DEBUG_PORT="${relay_port}"
   export CODEINFO_HOST_BROWSER_URL="http://${host_authority}:${host_port}"

@@ -43,16 +43,18 @@ setup() {
     : > "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
     compose_file=docker-compose.yml
     image=codeinfo2-server
+    preferred_port=2923
     if [ "${profile}" = local ]; then
       compose_file=docker-compose.local.yml
       image=codeinfo2-server-local
+      preferred_port=2953
     fi
     codeinfo2_run_compose_wrapper "${compose_file}" host-network-local-valid.json \
       CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1 CODEINFO_TEST_HOST_BROWSER_PROBE_STDOUT=24876 \
       CODEINFO_TEST_OCCUPIED_PORTS=9222
     assert_success
     if [ "${profile}" = local ]; then
-      assert_output --partial '"checkedPorts":[5510,5511,5512,2923,8931]'
+      assert_output --partial '"checkedPorts":[5510,5511,5512,2953,8931]'
     fi
     run grep -F -- "-f ${CODEINFO2_TASK9_TMPDIR}/docker-compose.host-browser.yml up -d" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
     assert_success
@@ -79,7 +81,7 @@ setup() {
     assert_failure
     run grep -F -- "${host_browser_test_token}" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
     assert_failure
-    run grep -Fx 'chrome_remote_debug_port=2923' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    run grep -Fx "chrome_remote_debug_port=${preferred_port}" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
     assert_success
     run grep -Fx "host_browser_scope=${profile}" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
     assert_success
@@ -91,24 +93,43 @@ setup() {
 @test "host-browser selects the returned free port and fails closed on exhaustion or probe failure for both profiles" {
   printf '%s\n' 'CODEINFO_BROWSER_RENDERER=host_browser' > "${CODEINFO2_TASK9_TMPDIR}/.env.local"
   printf '%s\n' '{"version":1,"port":24876,"token":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}' > "${CODEINFO2_TASK9_TMPDIR}/.codeinfo-host-browser.json"
-  local all_ports
-  all_ports="$(printf '%s,' {2900..2999})"
+  local preferred_port fallback_port last_port earlier_ports all_ports port_range
   for compose_file in docker-compose.yml docker-compose.local.yml; do
+    preferred_port=2923
+    fallback_port=2900
+    last_port=2949
+    earlier_ports="$(printf '%s,' {2900..2948})"
+    all_ports="$(printf '%s,' {2900..2949})"
+    port_range=2900..2949
+    if [ "${compose_file}" = docker-compose.local.yml ]; then
+      preferred_port=2953
+      fallback_port=2950
+      last_port=2999
+      earlier_ports="$(printf '%s,' {2950..2998})"
+      all_ports="$(printf '%s,' {2950..2999})"
+      port_range=2950..2999
+    fi
     : > "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
     codeinfo2_run_compose_wrapper "${compose_file}" host-network-local-valid.json \
-      CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1 CODEINFO_TEST_RELAY_OCCUPIED_PORTS=2923 \
+      CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1 "CODEINFO_TEST_RELAY_OCCUPIED_PORTS=${preferred_port}" \
       CODEINFO_TEST_OCCUPIED_PORTS=9222
     assert_success
     if [ "${compose_file}" = docker-compose.local.yml ]; then
-      assert_output --partial '"checkedPorts":[5510,5511,5512,2900,8931]'
+      assert_output --partial '"checkedPorts":[5510,5511,5512,2950,8931]'
     fi
-    run grep -Fx 'chrome_remote_debug_port=2900' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    run grep -Fx "chrome_remote_debug_port=${fallback_port}" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    assert_success
+    : > "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    codeinfo2_run_compose_wrapper "${compose_file}" host-network-local-valid.json \
+      CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1 "CODEINFO_TEST_RELAY_OCCUPIED_PORTS=${earlier_ports}"
+    assert_success
+    run grep -Fx "chrome_remote_debug_port=${last_port}" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
     assert_success
     : > "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
     codeinfo2_run_compose_wrapper "${compose_file}" host-network-local-valid.json \
       CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1 "CODEINFO_TEST_RELAY_OCCUPIED_PORTS=${all_ports}"
     assert_failure
-    assert_output --partial 'no free loopback TCP port'
+    assert_output --partial "no free loopback TCP port in ${port_range}"
     run grep -F -- 'docker-compose.host-browser.yml up -d' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
     assert_failure
     : > "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"

@@ -58,10 +58,11 @@ the containers mount the new state file; this preserves volumes. Stop the
 helper with Ctrl+C after the stack is down.
 
 Host rendering is intended for normal stack startup through the Compose
-wrapper. With host rendering enabled, each stack independently tries port
-`2923` first, then takes the first free port in `2900`–`2999`. Built-in clients
-use `CHROME_REMOTE_DEBUG_PORT` automatically. To see the main stack's port,
-run the following command.
+wrapper. With host rendering enabled, the main stack tries port `2923` first,
+then ascending ports in `2900`–`2949`. The local stack tries port `2953`
+first, then ascending ports in `2950`–`2999`. Startup fails if the selected
+range is full. Built-in clients use `CHROME_REMOTE_DEBUG_PORT` automatically.
+To see the main stack's port, run the following command.
 
 ```sh
 bash ./scripts/docker-compose-with-env.sh --env-file server/.env --env-file server/.env.local exec server printenv CHROME_REMOTE_DEBUG_PORT

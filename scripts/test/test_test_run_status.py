@@ -17,7 +17,7 @@ class TestRunStatus(unittest.TestCase):
         self.home = Path(self.tmp.name)
         self.sessions = self.home / "sessions"
         self.sessions.mkdir()
-        self.checkout = str(self.home / "checkout with spaces")
+        self.checkout = str((self.home / "checkout with spaces").resolve())
 
     def event(self, **changes):
         item = {"type": "CommandExecution", "process_id": "73575", "id": "exec-1",
@@ -26,8 +26,10 @@ class TestRunStatus(unittest.TestCase):
         item.update(changes)
         return {"type": "event_msg", "payload": {"type": "item_completed", "thread_id": "session-1", "turn_id": "turn-1", "item": item}}
 
-    def write(self, records, name="rollout-date-session-1.jsonl", sid="session-1"):
-        lines = [{"type": "session_meta", "payload": {"id": sid, "session_id": sid}}] + records
+    def write(self, records, name="rollout-date-session-1.jsonl", sid="session-1", root_id=None):
+        if root_id is None:
+            root_id = sid
+        lines = [{"type": "session_meta", "payload": {"id": sid, "session_id": root_id}}] + records
         (self.sessions / name).write_text("".join(json.dumps(line) + "\n" for line in lines))
 
     def recover(self, session=None):
@@ -85,6 +87,22 @@ class TestRunStatus(unittest.TestCase):
     def test_session_metadata_must_match_filename(self):
         self.write([self.event()], sid="wrong-session")
         self.assertEqual(self.recover("session-1")["result"], "unknown")
+
+    def test_distinct_root_session_and_exact_thread(self):
+        self.write([self.event()], root_id="root-1")
+        self.assertEqual(self.recover("session-1")["result"], "success")
+        self.assertEqual(self.recover("root-1")["result"], "unknown")
+        other = self.event()
+        other["payload"]["thread_id"] = "root-1"
+        self.write([self.event(), other], root_id="root-1")
+        self.assertEqual(self.recover("session-1")["result"], "unknown")
+
+    def test_malformed_session_metadata_ids(self):
+        for sid, root_id in [("bad id", "root-1"), ("session-1", "bad id"),
+                             ("session-1", 123), ("session-1", "")]:
+            with self.subTest(sid=sid, root_id=root_id):
+                self.write([self.event()], sid=sid, root_id=root_id)
+                self.assertEqual(self.recover()["result"], "unknown")
 
     def test_malformed_and_missing_evidence(self):
         self.write([self.event()])

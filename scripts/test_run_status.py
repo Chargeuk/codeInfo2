@@ -56,7 +56,9 @@ def candidate_records(path, pattern, session_id):
                     first = json.loads(data[:first_end])
                     meta = first.get("payload", {}) if first.get("type") == "session_meta" else {}
                     sid = meta.get("id")
-                    if (not valid_id(sid) or meta.get("session_id") not in (None, sid)
+                    # The metadata session_id may identify a different root session.
+                    if (not valid_id(sid) or (meta.get("session_id") is not None
+                                              and not valid_id(meta["session_id"]))
                             or (session_id is not None and sid != session_id)):
                         raise ValueError("invalid session metadata")
                 yield sid, json.loads(data[start:end])
@@ -151,7 +153,7 @@ def recover(home, checkout, process_id, session_id=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--process-id", required=True, help="Codex process ID")
-    parser.add_argument("--session-id", help="Restrict to a Codex session ID")
+    parser.add_argument("--session-id", help="Restrict to the exact Codex thread ID")
     parser.add_argument("--cwd", default=os.getcwd(), help="Target checkout (default: current directory)")
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9]+", args.process_id):

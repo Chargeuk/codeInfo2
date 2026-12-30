@@ -2,6 +2,7 @@ name: codeinfo2-local
 
 services:
   server:
+    init: true
     container_name: codeinfo2-server-local
     build:
       context: .

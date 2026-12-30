@@ -2,6 +2,7 @@ name: codeinfo2-e2e
 
 services:
   server:
+    init: true
     container_name: codeinfo2-server-e2e
     build:
       context: .

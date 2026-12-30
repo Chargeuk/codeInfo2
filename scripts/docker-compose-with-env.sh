@@ -53,6 +53,7 @@ process.stdout.write(timeZone || "UTC");
 }
 
 PORT_PROBE_LAST_ERROR=""
+LOCAL_CHROME_REMOTE_DEBUG_PORT=9222
 
 json_bool() {
   case "${1:-}" in
@@ -145,6 +146,7 @@ resolve_docker_socket() {
 parse_compose_args() {
   COMPOSE_FILES=()
   COMPOSE_FILE_EXPLICIT=0
+  COMPOSE_BASE_ADDED=0
   COMPOSE_PROJECT_DIRECTORY=""
   COMPOSE_OPTIONS=()
   COMPOSE_SUBCOMMAND=""
@@ -169,8 +171,13 @@ parse_compose_args() {
           shift 2
           continue
           ;;
-        --file=* | --env-file=* | --project-name=* | --profile=* | --project-directory=* | --ansi=* | --progress=*)
+        -f?* | --file=* | --env-file=* | --project-name=* | --profile=* | --project-directory=* | --ansi=* | --progress=*)
           case "$1" in
+            -f?*)
+              local file_value="${1#-f}"
+              COMPOSE_FILES+=("${file_value#=}")
+              COMPOSE_FILE_EXPLICIT=1
+              ;;
             --file=*)
               COMPOSE_FILES+=("${1#*=}")
               COMPOSE_FILE_EXPLICIT=1
@@ -200,7 +207,8 @@ parse_compose_args() {
     shift
   done
 
-  if [ "${#COMPOSE_FILES[@]}" -eq 0 ]; then
+  COMPOSE_USER_FILE_COUNT="${#COMPOSE_FILES[@]}"
+  if [ "${COMPOSE_USER_FILE_COUNT}" -eq 0 ]; then
     COMPOSE_FILES=("docker-compose.yml")
   fi
 }
@@ -463,25 +471,7 @@ const values = Object.fromEntries(text.split(/\r?\n/).filter(l => l.includes("="
 process.stdout.write(JSON.stringify(Object.fromEntries(["CODEINFO_CODEX_SQLITE_VOLUME", "CODEINFO_CODEX_SQLITE_THREAD_HISTORY_SEED", "CODEINFO_CODEX_SQLITE_THREAD_HISTORY_SHA256", "CODEINFO_CODEX_SQLITE_STATE_SEED", "CODEINFO_CODEX_SQLITE_STATE_SHA256", "COMPOSE_FILE"].map(k => [k, values[k] || ""]))));
 });')"
   [ "$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).CODEINFO_CODEX_SQLITE_VOLUME)' "${selection}")" = "1" ] || return 0
-  # An implicit invocation may select E2E/custom files through dotenv instead.
-  if [ "${COMPOSE_FILE_EXPLICIT}" -eq 0 ] && [ -n "$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).COMPOSE_FILE)' "${selection}")" ]; then
-    return 0
-  fi
-  if [ "${COMPOSE_FILE_EXPLICIT}" -eq 0 ]; then
-    # Compose auto-discovers these names from its working directory. Adding -f
-    # would suppress overrides or replace a preferred custom base, so opt out.
-    # Names/order: compose-spec/compose-go cli/options.go Default*FileNames.
-    if ! node -e '
-const fs = require("node:fs"), path = require("node:path");
-const [repoRoot, projectDirectory] = process.argv.slice(1);
-const directory = path.resolve(projectDirectory || process.cwd());
-if (directory !== path.resolve(repoRoot)) process.exit(1);
-const bases = ["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"];
-const overrides = ["compose.override.yml", "compose.override.yaml", "docker-compose.override.yml", "docker-compose.override.yaml"];
-const selectedBase = bases.find(name => fs.existsSync(path.join(directory, name)));
-process.exit(selectedBase === "docker-compose.yml" && !overrides.some(name => fs.existsSync(path.join(directory, name))) ? 0 : 1);
-' "${repo_root}" "${COMPOSE_PROJECT_DIRECTORY}"; then return 0; fi
-  fi
+  implicit_compose_selection_safe "${repo_root}" "$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).COMPOSE_FILE)' "${selection}")" || return 0
   seed_file="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).CODEINFO_CODEX_SQLITE_THREAD_HISTORY_SEED)' "${selection}")"
   seed_hash="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).CODEINFO_CODEX_SQLITE_THREAD_HISTORY_SHA256)' "${selection}")"
   state_file="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).CODEINFO_CODEX_SQLITE_STATE_SEED)' "${selection}")"
@@ -507,7 +497,7 @@ process.exit(selectedBase === "docker-compose.yml" && !overrides.some(name => fs
         node "${repo_root}/scripts/codex-sqlite-volume.mjs" check-writers "${mount_descriptor}"
     fi
   fi
-  if [ "${COMPOSE_FILE_EXPLICIT}" -eq 0 ]; then COMPOSE_OPTIONS+=(-f "${COMPOSE_FILES[0]}"); fi
+  if [ "${COMPOSE_FILE_EXPLICIT}" -eq 0 ]; then COMPOSE_OPTIONS+=(-f "${COMPOSE_FILES[0]}"); COMPOSE_BASE_ADDED=1; fi
   COMPOSE_OPTIONS+=(-f "${repo_root}/docker-compose.codex-sqlite.yml")
   COMPOSE_FILES+=("${repo_root}/docker-compose.codex-sqlite.yml")
   if [ -n "${seed_file}" ]; then
@@ -522,7 +512,251 @@ process.exit(selectedBase === "docker-compose.yml" && !overrides.some(name => fs
   if [ "${#COMPOSE_SUBCOMMAND_ARGS[@]}" -gt 0 ]; then COMPOSE_FINAL_ARGS+=("${COMPOSE_SUBCOMMAND_ARGS[@]}"); fi
 }
 
-add_optional_nvidia_renderer() {
+# Shared implicit-discovery guard: adding -f must preserve Compose's selection.
+implicit_compose_selection_safe() {
+  local repo_root="$1" compose_file="$2"
+  [ "${COMPOSE_FILE_EXPLICIT}" -eq 0 ] || return 0
+  [ -z "${compose_file}" ] || return 1
+  # Names/order: compose-spec/compose-go cli/options.go Default*FileNames.
+  node -e '
+const fs = require("node:fs"), path = require("node:path");
+const [repoRoot, projectDirectory] = process.argv.slice(1);
+const directory = path.resolve(projectDirectory || process.cwd());
+if (directory !== path.resolve(repoRoot)) process.exit(1);
+const bases = ["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"];
+const overrides = ["compose.override.yml", "compose.override.yaml", "docker-compose.override.yml", "docker-compose.override.yaml"];
+const selectedBase = bases.find(name => fs.existsSync(path.join(directory, name)));
+process.exit(selectedBase === "docker-compose.yml" && !overrides.some(name => fs.existsSync(path.join(directory, name))) ? 0 : 1);
+' "${repo_root}" "${COMPOSE_PROJECT_DIRECTORY}"
+}
+
+host_browser_compose_selection_safe() {
+  local repo_root="$1" selected compose_file
+  [ "${COMPOSE_USER_FILE_COUNT}" -le 1 ] || return 1
+  selected="$(node -e 'process.stdout.write(require("node:path").resolve(process.argv[1]))' "${COMPOSE_FILES[0]}")"
+  case "${selected}" in
+    "${repo_root}/docker-compose.yml" | "${repo_root}/docker-compose.local.yml") ;;
+    *) return 1 ;;
+  esac
+  [ "${COMPOSE_FILE_EXPLICIT}" -eq 0 ] || return 0
+  compose_file="$(compose_config --environment | node -e '
+let text = ""; process.stdin.on("data", c => text += c); process.stdin.on("end", () => {
+  const line = text.split(/\r?\n/).find(line => line.startsWith("COMPOSE_FILE="));
+  if (line) process.stdout.write(line.slice("COMPOSE_FILE=".length));
+});')" || return 1
+  implicit_compose_selection_safe "${repo_root}" "${compose_file}"
+}
+
+# A Playwright-only invocation must keep its own Chromium, including --no-deps.
+host_browser_server_selected() {
+  local arg skip=0 targets=0 server=0 client=0
+  [ "${#COMPOSE_SUBCOMMAND_ARGS[@]}" -gt 0 ] || return 0
+  for arg in "${COMPOSE_SUBCOMMAND_ARGS[@]}"; do
+    if [ "${skip}" -eq 1 ]; then skip=0; continue; fi
+    case "${arg}" in
+      --no-deps) return 1 ;;
+      --scale | --pull | --wait-timeout | --timeout | -t | --attach | --no-attach | --exit-code-from) skip=1 ;;
+      -*) ;;
+      *) targets=1; [ "${arg}" != server ] || server=1; [ "${arg}" != client ] || client=1 ;;
+    esac
+  done
+  [ "${targets}" -eq 0 ] || [ "${server}" -eq 1 ] || [ "${client}" -eq 1 ]
+}
+
+# Bind every candidate in one host-network container; connection probes can miss
+# bound sockets that are not listening. Unexpected bind errors fail closed.
+select_host_browser_port() {
+  local image="$1" profile="$2" result status host_busy="" low high preferred
+  case "${profile}" in
+    main) low=2900; high=2949; preferred=2923 ;;
+    local) low=2950; high=2999; preferred=2953 ;;
+    *) printf '%s\n' 'CODEINFO host-browser startup failed: invalid port probe profile.' >&2; return 1 ;;
+  esac
+  # Docker Desktop has a separate VM namespace; also exclude ports bound on
+  # the macOS host when the wrapper runs there.
+  if [ "${HOST_OS}" = "Darwin" ] && [[ "${DOCKER_OPERATING_SYSTEM_LC}" == *"docker desktop"* ]]; then
+    if ! host_busy="$(node -e '
+const net = require("node:net");
+const [low, high] = process.argv.slice(1).map(Number);
+(async () => {
+  const busy = [];
+  for (let port = low; port <= high; port++) {
+    const free = await new Promise((resolve, reject) => {
+      const server = net.createServer();
+      server.once("error", error => error.code === "EADDRINUSE" ? resolve(false) : reject(error));
+      server.listen({host: "127.0.0.1", port, exclusive: true}, () => server.close(() => resolve(true)));
+    });
+    if (!free) busy.push(port);
+  }
+  process.stdout.write(busy.join(","));
+})().catch(() => { process.exitCode = 1; });
+' "${low}" "${high}")"; then
+      printf '%s\n' 'CODEINFO host-browser startup failed: cannot check loopback TCP ports on the Docker Desktop host.' >&2
+      return 1
+    fi
+  fi
+  set +e
+  result="$(docker_cmd run --rm --pull never --network host --entrypoint node "${image}" -e '
+const net = require("node:net");
+const [hostBusy, lowValue, highValue, preferredValue] = process.argv.slice(1);
+const [low, high, preferred] = [lowValue, highValue, preferredValue].map(Number);
+(async () => {
+  const busy = new Set((hostBusy || "").split(",").map(Number));
+  for (const port of [preferred, ...Array.from({ length: high - low + 1 }, (_, i) => low + i).filter(p => p !== preferred)]) {
+    if (busy.has(port)) continue;
+    const available = await new Promise((resolve, reject) => {
+      const server = net.createServer();
+      server.once("error", error => error.code === "EADDRINUSE" ? resolve(false) : reject(error));
+      server.listen({ host: "127.0.0.1", port, exclusive: true }, () => server.close(() => resolve(true)));
+    });
+    if (available) { process.stdout.write(String(port)); return; }
+  }
+  process.exitCode = 3;
+})().catch(() => { process.exitCode = 2; });
+' "${host_busy}" "${low}" "${high}" "${preferred}" 2>&1)"
+  status=$?
+  set -e
+  if [ "${status}" -ne 0 ]; then
+    if [ "${status}" -eq 3 ]; then
+      printf '%s\n' "CODEINFO host-browser startup failed: no free loopback TCP port in ${low}..${high}." >&2
+    else
+      printf '%s\n' "CODEINFO host-browser startup failed: cannot check loopback TCP ports in the Docker host network (exit ${status})." >&2
+    fi
+    return 1
+  fi
+  case "${result}" in
+    29[0-9][0-9])
+      if [ "${result}" -ge "${low}" ] && [ "${result}" -le "${high}" ]; then
+        printf '%s' "${result}"
+      else
+        printf '%s\n' 'CODEINFO host-browser startup failed: invalid port probe result.' >&2; return 1
+      fi
+      ;;
+    *) printf '%s\n' 'CODEINFO host-browser startup failed: invalid port probe result.' >&2; return 1 ;;
+  esac
+}
+
+probe_host_browser_renderer() {
+  local repo_root="$1" profile="$2"
+  local host_address host_authority host_port host_generation image probe_name
+  image=codeinfo2-server
+  if [ "${profile}" = "local" ]; then image=codeinfo2-server-local; fi
+
+  # Read dotenv as data; the probe keeps the token out of its argv and environment.
+  if ! host_address="$(node -e '
+const fs = require("node:fs");
+const net = require("node:net");
+const { parseEnv } = require("node:util");
+let values = {};
+try { values = parseEnv(fs.readFileSync(process.argv[1], "utf8")); }
+catch (error) { if (error.code !== "ENOENT") process.exit(1); }
+const address = (process.env.CODEINFO_HOST_BROWSER_ADDRESS || values.CODEINFO_HOST_BROWSER_ADDRESS || "127.0.0.1").trim();
+const validName = address.length <= 253 && address.split(".").every((label) => /^(?=.{1,63}$)[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/u.test(label));
+if (net.isIP(address) || validName) process.stdout.write(address);
+else process.exit(1);
+' "${repo_root}/.env.local")"; then
+    printf '%s\n' 'Warning: invalid CODEINFO_HOST_BROWSER_ADDRESS; using CPU. Start the host-browser broker and set it to a hostname or IP without a scheme or path.' >&2
+    return 0
+  fi
+  host_authority="$(node -e 'const net = require("node:net"); const host = process.argv[1]; process.stdout.write(net.isIP(host) === 6 ? `[${host}]` : host);' "${host_address}")"
+  if [ ! -f "${repo_root}/.codeinfo-host-browser.json" ] || [ ! -r "${repo_root}/.codeinfo-host-browser.json" ]; then
+    printf '%s\n' 'Warning: host-browser state is unavailable; using CPU. Start the host-browser broker so it writes .codeinfo-host-browser.json.' >&2
+    return 0
+  fi
+
+  probe_name="codeinfo2-host-browser-probe-$$-${RANDOM}"
+  if ! host_port="$(node -e '
+const { spawnSync } = require("node:child_process");
+const [docker, name, image, statePath, address] = process.argv.slice(1);
+const script = `
+import { readFile } from "node:fs/promises";
+import { isIP } from "node:net";
+let signal;
+try {
+  let state;
+  try { state = JSON.parse(await readFile("/run/codeinfo/host-browser.json", "utf8")); }
+  catch { process.exit(2); }
+  if (!state || state.version !== 1 || !Number.isInteger(state.port) || state.port < 1 || state.port > 65535 || typeof state.token !== "string" || !/^[a-f0-9]{64}$/.test(state.token)) process.exit(2);
+  const host = ${JSON.stringify(address)};
+  const authority = isIP(host) === 6 ? "[" + host + "]" : host;
+  signal = AbortSignal.timeout(2500);
+  const response = await fetch("http://" + authority + ":" + state.port + "/health", { headers: { authorization: "Bearer " + state.token }, redirect: "error", signal });
+  if (response.status === 401 || response.status === 403) process.exit(7);
+  if (response.status !== 200 || Number(response.headers.get("content-length") || 0) > 1024) process.exit(3);
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > 1024) { await reader.cancel(); process.exit(3); }
+    chunks.push(value);
+  }
+  let body;
+  try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+  catch { process.exit(4); }
+  if (!body || body.version !== 1) process.exit(4);
+  process.stdout.write(String(state.port));
+} catch { process.exit(signal?.aborted ? 6 : 5); }
+`;
+const args = ["run", "--rm", "--name", name, "--pull", "never", "--network", "host", "--mount", `type=bind,src=${statePath},dst=/run/codeinfo/host-browser.json,readonly`, "--entrypoint", "node", image, "--input-type=module", "-e", script];
+const result = spawnSync(docker, args, { encoding: "utf8", timeout: 30000, killSignal: "SIGKILL", maxBuffer: 1024, stdio: ["ignore", "pipe", "ignore"] });
+const port = (result.stdout || "").trim();
+const numericPort = /^[0-9]{1,5}$/.test(port) ? Number(port) : 0;
+if (result.error || result.status !== 0 || numericPort < 1 || numericPort > 65535) {
+  let reason;
+  if (result.error?.code === "ETIMEDOUT") reason = "host-browser probe timed out after 30s";
+  else if (result.error) reason = "host-browser Docker spawn failed";
+  else if (result.status === 2) reason = "invalid host-browser state";
+  else if (result.status === 3) reason = "host-browser health response failed";
+  else if (result.status === 4) reason = "invalid host-browser health response";
+  else if (result.status === 5) reason = "host-browser health request failed";
+  else if (result.status === 6) reason = "host-browser health request timed out after 2500ms";
+  else if (result.status === 7) reason = "host-browser authentication rejected (401 or 403)";
+  else if (result.status !== 0) reason = Number.isInteger(result.status) ? `host-browser Docker probe failed (exit ${result.status})` : "host-browser Docker probe terminated";
+  else reason = "invalid port from host-browser probe";
+  console.error(`Warning: ${reason}; using CPU.`);
+  let cleaned = false;
+  for (let attempt = 0; attempt < 2 && !cleaned; attempt++) {
+    const cleanup = spawnSync(docker, ["rm", "-f", name], { encoding: "utf8", timeout: 10000, killSignal: "SIGKILL", maxBuffer: 4096, stdio: ["ignore", "ignore", "pipe"] });
+    cleaned = !cleanup.error && (cleanup.status === 0 || (cleanup.status !== null && (cleanup.stderr || "").trim() === `Error response from daemon: No such container: ${name}`));
+  }
+  if (!cleaned) console.error(`Warning: host-browser probe cleanup unresolved for ${name}.`);
+  process.exit(1);
+}
+process.stdout.write(port);
+' "${DOCKER_BIN}" "${probe_name}" "${image}" "${repo_root}/.codeinfo-host-browser.json" "${host_address}")"; then
+    return 0
+  fi
+
+  # Rotate the resolved Compose spec when the broker writes a fresh token file.
+  if ! host_generation="$(node -e '
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const state = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+if (state.version !== 1 || typeof state.token !== "string" || !/^[a-f0-9]{64}$/.test(state.token)) process.exit(1);
+process.stdout.write(crypto.createHash("sha256").update(state.token).digest("hex").slice(0, 16));
+' "${repo_root}/.codeinfo-host-browser.json")"; then
+    printf '%s\n' 'Warning: host-browser state changed during startup; using CPU. Start the host-browser broker and retry.' >&2
+    return 0
+  fi
+  local relay_port
+  relay_port="$(select_host_browser_port "${image}" "${profile}")" || return 1
+  if [ "${profile}" = "local" ]; then LOCAL_CHROME_REMOTE_DEBUG_PORT="${relay_port}"; fi
+  export CHROME_REMOTE_DEBUG_PORT="${relay_port}"
+  export CODEINFO_HOST_BROWSER_URL="http://${host_authority}:${host_port}"
+  export CODEINFO_HOST_BROWSER_SCOPE="${profile}"
+  export CODEINFO_HOST_BROWSER_GENERATION="${host_generation}"
+  if [ "${COMPOSE_FILE_EXPLICIT}" -eq 0 ] && [ "${COMPOSE_BASE_ADDED}" -eq 0 ]; then COMPOSE_OPTIONS+=(-f "${COMPOSE_FILES[0]}"); fi
+  local override="${repo_root}/docker-compose.host-browser.yml"
+  COMPOSE_OPTIONS+=(-f "${override}")
+  COMPOSE_FILES+=("${override}")
+  COMPOSE_FINAL_ARGS=("${COMPOSE_OPTIONS[@]}" "${COMPOSE_SUBCOMMAND}")
+  if [ "${#COMPOSE_SUBCOMMAND_ARGS[@]}" -gt 0 ]; then COMPOSE_FINAL_ARGS+=("${COMPOSE_SUBCOMMAND_ARGS[@]}"); fi
+}
+
+add_optional_browser_renderer() {
   # Only startup of the checked-in main/local stacks selects a renderer.
   [ "${COMPOSE_SUBCOMMAND}" = "up" ] || return 0
   case "$(basename "${COMPOSE_FILES[0]}")" in
@@ -533,7 +767,7 @@ add_optional_nvidia_renderer() {
     main | local) ;;
     *) return 0 ;;
   esac
-  local repo_root renderer image probe_name
+  local repo_root renderer image probe_name profile
   repo_root="$(repo_root_for_compose_wrapper)"
   if ! renderer="$(node -e '
 const fs = require("node:fs");
@@ -549,6 +783,16 @@ try {
   fi
   case "${renderer}" in
     "" | cpu) return 0 ;;
+    host_browser)
+      host_browser_server_selected || return 0
+      if ! host_browser_compose_selection_safe "${repo_root}"; then
+        printf '%s\n' 'Warning: host-browser overlay skipped because Compose file selection is not the checked-in stack.' >&2
+        return 0
+      fi
+      profile="$(compose_profile_for_files)"
+      probe_host_browser_renderer "${repo_root}" "${profile}"
+      return $?
+      ;;
     nvidia_wsl | nvidia_ubuntu) ;;
     *) printf '%s\n' 'Warning: unknown browser renderer selection; using CPU.' >&2; return 0 ;;
   esac
@@ -683,7 +927,7 @@ determine_checked_ports_csv() {
   case "${compose_profile}" in
     local)
       if [[ "${host_network_services}" == *,server,* ]]; then
-        checked_ports="5510,5511,5512,9222"
+        checked_ports="5510,5511,5512,${LOCAL_CHROME_REMOTE_DEBUG_PORT}"
       fi
       if [[ "${host_network_services}" == *,playwright-mcp,* ]]; then
         checked_ports="${checked_ports:+${checked_ports},}8931"
@@ -1013,14 +1257,14 @@ run_compose_preflight_if_needed() {
 
   if [ "${compose_profile}" = "local" ] && [ "${host_network_service_count}" -gt 0 ] && [ "${server_service_present}" = "true" ]; then
     case ",${checked_ports_csv}," in
-      *,9222,*)
+      *,"${LOCAL_CHROME_REMOTE_DEBUG_PORT}",*)
         ;;
       *)
         fail_preflight \
           "${compose_file_display}" \
           "${playwright_service_present}" \
           "${checked_ports_csv}" \
-          "CODEINFO compose preflight failed for ${compose_file_display} service server: the local host-network manual-testing contract must keep Chrome DevTools on port 9222."
+          "CODEINFO compose preflight failed for ${compose_file_display} service server: the local host-network manual-testing contract must keep Chrome DevTools on port ${LOCAL_CHROME_REMOTE_DEBUG_PORT}."
         ;;
     esac
   fi
@@ -1098,7 +1342,7 @@ fi
 
 add_optional_codex_sqlite_volume
 add_optional_local_share_if_available
-add_optional_nvidia_renderer
+add_optional_browser_renderer
 run_compose_preflight_if_needed
 
 exec "${DOCKER_BIN}" compose "${COMPOSE_FINAL_ARGS[@]}"

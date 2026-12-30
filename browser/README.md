@@ -4,9 +4,10 @@
 
 Browser rendering uses `cpu` by default. The host-only
 `CODEINFO_BROWSER_RENDERER` setting in the repository-root `.env.local` opts in
-to NVIDIA acceleration; do not put it in `server/.env.local`. The setting
-applies to both the server's remote-debugging Chromium and the separately
-containerized Playwright MCP browser. Unknown values warn and use CPU rendering.
+to NVIDIA acceleration or host browser rendering; do not put it in
+`server/.env.local`. The setting applies to both the server's remote-debugging
+Chromium and the separately containerized Playwright MCP browser. Unknown
+values warn and use CPU rendering.
 
 On NVIDIA WSL, set `CODEINFO_BROWSER_RENDERER=nvidia_wsl` to use the host's
 already-configured NVIDIA/WSLg setup without modifying host drivers. On native
@@ -21,6 +22,98 @@ candidate server launcher and actual MCP `browser_evaluate` browser each
 reported ANGLE NVIDIA GB10 OpenGL ES 3.2 for WebGL 1 and 2, with correct pixel
 readbacks and zero GL errors. This proof covers the isolated browser routes;
 the full application stack and native x86 hardware were not tested.
+
+## Host browser rendering
+
+Host browser rendering is opt-in. For a manual run, add
+`CODEINFO_BROWSER_RENDERER=host_browser` to the repository-root `.env.local`,
+start the helper from the repository root, then build and start the stack. Keep
+the helper running until the stack is stopped:
+
+```sh
+npm run compose:build
+npm run compose:up
+```
+
+Run the helper in its own terminal. The project requires Node.js 24 or newer
+and installed repository dependencies (including Playwright). Use the command
+for the host that runs Chrome:
+
+```sh
+# macOS or Linux
+./start-host-browser-server.sh
+
+# Windows PowerShell (including when Docker runs under WSL)
+.\start-host-browser-server.ps1
+```
+
+The helper binds to `127.0.0.1:24876` by default and writes
+`.codeinfo-host-browser.json` in the repository root. The file contains the
+version-1 state and bearer token used to authenticate the local relay; do not
+share it or commit it. If startup reports that the state file already exists,
+first confirm that no host-browser helper is running. Only then remove the
+stale file and start the helper again. If restarting the helper while the
+stack is running, run `npm run compose:down` and then `npm run compose:up` so
+the containers mount the new state file; this preserves volumes. Stop the
+helper with Ctrl+C after the stack is down.
+
+Host rendering is intended for normal stack startup through the Compose
+wrapper. With host rendering enabled, the main stack tries port `2923` first,
+then ascending ports in `2900`–`2949`. The local stack tries port `2953`
+first, then ascending ports in `2950`–`2999`. Startup fails if the selected
+range is full. Built-in clients use `CHROME_REMOTE_DEBUG_PORT` automatically.
+To see the main stack's port, run the following command.
+
+```sh
+bash ./scripts/docker-compose-with-env.sh --env-file server/.env --env-file server/.env.local exec server printenv CHROME_REMOTE_DEBUG_PORT
+```
+
+For `compose:local`, run this command instead.
+
+```sh
+docker exec codeinfo2-server-local printenv CHROME_REMOTE_DEBUG_PORT
+```
+
+When host rendering is off, local container Chromium still defaults to port
+`9222`. The host-browser helper stays on `24876` unless configured otherwise.
+
+Standalone Playwright runs use their bundled Chromium. The wrapper leaves
+implicit user-defined Compose file selections intact. Host rendering does not
+change CPU or NVIDIA rendering modes.
+
+Custom multi-file Compose selections skip the host-browser overlay. The relay
+accepts `localhost`, `127.0.0.1`, `[::1]`, and `host.docker.internal` as the
+`Host` name when paired with the actual relay port. It rejects requests with an
+`Origin` header over both HTTP and WebSocket. Node MCP agents work without one.
+The relay still listens on `127.0.0.1`, so the `Host` allowlist does not grant
+network access.
+
+For Docker running on the same host, the default loopback address is used. If
+the containers must reach the host through another interface, set
+`CODEINFO_HOST_BROWSER_ADDRESS` in the repository-root `.env.local` to the
+host's reachable IP address or hostname (without a scheme or path), and set
+`CODEINFO_HOST_BROWSER_BIND` in the helper's environment to that private
+interface address. The helper binds to loopback by default; optionally set
+`CODEINFO_HOST_BROWSER_PORT` to change its port from `24876`. The browser
+executable is auto-detected; set `CODEINFO_HOST_BROWSER_EXECUTABLE` in the
+helper's environment to select a custom path. The helper lazily starts
+separate Chrome instances for the server CDP browser and the Playwright MCP
+browser. An observed idle browser was reclaimed after the 30-second grace
+period, and the next request started a new instance.
+
+If host-browser preflight is unavailable, the wrapper warns and falls back to
+CPU rendering. The existing `cpu`, `nvidia_wsl`, and `nvidia_ubuntu` modes and
+E2E browser contracts remain available. Open applications through URLs
+reachable from the host. This mode is separate from Playwright Test runs
+against external repositories.
+
+An isolated Mac proof used Chrome 158.0.8127.88, Docker Desktop's real Linux
+ARM64 DevTools CDP route, and the pinned Playwright MCP image 0.0.83. On Apple
+M4 Max, ANGLE Metal produced WebGL 1 and 2 pixel `[51,102,204,255]` with zero
+GL errors. The proof also covered native XR, opt-in and reset, lazy startup of
+the separate Chrome instances, and cleanup. This is isolated proof scope, not
+full application stack validation. Actual Windows and native Linux runs are
+unverified. Existing WSL and Ubuntu evidence below is unchanged.
 
 ## Rendering proof status
 

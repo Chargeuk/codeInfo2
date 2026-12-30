@@ -211,7 +211,7 @@ Use this document for API contracts, protocol details, and advanced runtime beha
   - dedicated agents MCP listener: `http://host.docker.internal:5012`
   - Chroma vector store: `http://host.docker.internal:8300`
   - Playwright MCP control URL: `http://host.docker.internal:8932/mcp`
-  - local manual-debug Chrome DevTools discovery: `http://host.docker.internal:9222`
+  - local manual-debug Chrome DevTools discovery uses `http://host.docker.internal:<CHROME_REMOTE_DEBUG_PORT>`. See [browser rendering modes](../browser/README.md) for port selection and discovery details.
 - E2E keeps the same split on host-visible addresses:
   - browser base URL: `http://host.docker.internal:6001`
   - REST API plus classic `POST /mcp`: `http://host.docker.internal:6010`

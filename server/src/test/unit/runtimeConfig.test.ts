@@ -1678,6 +1678,7 @@ describe('runtimeConfig Context7 overlay', () => {
     });
     const normalized = normalizeCodeinfoRuntimeConfigPlaceholders(parsed!, {
       CODEINFO_SERVER_PORT: '6010',
+      CHROME_REMOTE_DEBUG_PORT: '2947',
       CODEINFO_CHAT_MCP_PORT: '6011',
       CODEINFO_AGENTS_MCP_PORT: '6012',
       CODEINFO_WEB_MCP_PORT: '6013',
@@ -1707,7 +1708,7 @@ describe('runtimeConfig Context7 overlay', () => {
         args: [
           '-y',
           'chrome-devtools-mcp@latest',
-          '--browser-url=http://127.0.0.1:9222',
+          '--browser-url=http://127.0.0.1:2947',
         ],
         startup_timeout_sec: 20,
       },

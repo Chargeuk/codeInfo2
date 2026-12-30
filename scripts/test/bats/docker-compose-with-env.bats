@@ -33,6 +33,333 @@ setup() {
   done
 }
 
+@test "healthy host-browser broker adds the scoped overlay for main and local without GPU probes" {
+  local host_browser_test_token=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  printf '%s\n' 'CODEINFO_BROWSER_RENDERER=host_browser' > "${CODEINFO2_TASK9_TMPDIR}/.env.local"
+  printf '{"version":1,"port":24876,"token":"%s"}\n' "${host_browser_test_token}" > "${CODEINFO2_TASK9_TMPDIR}/.codeinfo-host-browser.json"
+  run grep -F 'PLAYWRIGHT_MCP_CDP_ENDPOINT: http://127.0.0.1:${CHROME_REMOTE_DEBUG_PORT}/playwright' "${CODEINFO2_REPO_ROOT}/docker-compose.host-browser.yml"
+  assert_success
+  for profile in main local; do
+    : > "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    compose_file=docker-compose.yml
+    image=codeinfo2-server
+    preferred_port=2923
+    if [ "${profile}" = local ]; then
+      compose_file=docker-compose.local.yml
+      image=codeinfo2-server-local
+      preferred_port=2953
+    fi
+    codeinfo2_run_compose_wrapper "${compose_file}" host-network-local-valid.json \
+      CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1 CODEINFO_TEST_HOST_BROWSER_PROBE_STDOUT=24876 \
+      CODEINFO_TEST_OCCUPIED_PORTS=9222
+    assert_success
+    if [ "${profile}" = local ]; then
+      assert_output --partial '"checkedPorts":[5510,5511,5512,2953,8931]'
+    fi
+    run grep -F -- "-f ${CODEINFO2_TASK9_TMPDIR}/docker-compose.host-browser.yml up -d" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    assert_success
+    run grep -F -- "${image}" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    assert_success
+    run grep -F -- "run --rm --name codeinfo2-host-browser-probe-" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    assert_success
+    for required in \
+      '--pull never' \
+      '--network host' \
+      "src=${CODEINFO2_TASK9_TMPDIR}/.codeinfo-host-browser.json,dst=/run/codeinfo/host-browser.json,readonly" \
+      '--entrypoint node' \
+      '--input-type=module' \
+      'import { readFile } from "node:fs/promises"' \
+      'AbortSignal.timeout(2500)'; do
+      run grep -F -- "${required}" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+      assert_success
+    done
+    run grep -E '^rm ' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    assert_failure
+    run grep -F -- '--gpus all' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    assert_failure
+    run grep -F -- 'nvidia-smi' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    assert_failure
+    run grep -F -- "${host_browser_test_token}" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    assert_failure
+    run grep -Fx "chrome_remote_debug_port=${preferred_port}" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    assert_success
+    run grep -Fx "host_browser_scope=${profile}" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    assert_success
+    run grep -E '^host_browser_generation=[a-f0-9]{16}$' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    assert_success
+  done
+}
+
+@test "host-browser selects the returned free port and fails closed on exhaustion or probe failure for both profiles" {
+  printf '%s\n' 'CODEINFO_BROWSER_RENDERER=host_browser' > "${CODEINFO2_TASK9_TMPDIR}/.env.local"
+  printf '%s\n' '{"version":1,"port":24876,"token":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}' > "${CODEINFO2_TASK9_TMPDIR}/.codeinfo-host-browser.json"
+  local preferred_port fallback_port last_port earlier_ports all_ports port_range
+  for compose_file in docker-compose.yml docker-compose.local.yml; do
+    preferred_port=2923
+    fallback_port=2900
+    last_port=2949
+    earlier_ports="$(printf '%s,' {2900..2948})"
+    all_ports="$(printf '%s,' {2900..2949})"
+    port_range=2900..2949
+    if [ "${compose_file}" = docker-compose.local.yml ]; then
+      preferred_port=2953
+      fallback_port=2950
+      last_port=2999
+      earlier_ports="$(printf '%s,' {2950..2998})"
+      all_ports="$(printf '%s,' {2950..2999})"
+      port_range=2950..2999
+    fi
+    : > "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    codeinfo2_run_compose_wrapper "${compose_file}" host-network-local-valid.json \
+      CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1 "CODEINFO_TEST_RELAY_OCCUPIED_PORTS=${preferred_port}" \
+      CODEINFO_TEST_OCCUPIED_PORTS=9222
+    assert_success
+    if [ "${compose_file}" = docker-compose.local.yml ]; then
+      assert_output --partial '"checkedPorts":[5510,5511,5512,2950,8931]'
+    fi
+    run grep -Fx "chrome_remote_debug_port=${fallback_port}" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    assert_success
+    : > "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    codeinfo2_run_compose_wrapper "${compose_file}" host-network-local-valid.json \
+      CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1 "CODEINFO_TEST_RELAY_OCCUPIED_PORTS=${earlier_ports}"
+    assert_success
+    run grep -Fx "chrome_remote_debug_port=${last_port}" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    assert_success
+    : > "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    codeinfo2_run_compose_wrapper "${compose_file}" host-network-local-valid.json \
+      CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1 "CODEINFO_TEST_RELAY_OCCUPIED_PORTS=${all_ports}"
+    assert_failure
+    assert_output --partial "no free loopback TCP port in ${port_range}"
+    run grep -F -- 'docker-compose.host-browser.yml up -d' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    assert_failure
+    : > "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    codeinfo2_run_compose_wrapper "${compose_file}" host-network-local-valid.json \
+      CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1 CODEINFO_TEST_RELAY_PORT_EXIT_CODE=125
+    assert_failure
+    assert_output --partial 'cannot check loopback TCP ports'
+    run grep -F -- 'docker-compose.host-browser.yml up -d' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    assert_failure
+  done
+}
+
+@test "host-browser leaves standalone Playwright targets containerized" {
+  printf '%s\n' 'CODEINFO_BROWSER_RENDERER=host_browser' > "${CODEINFO2_TASK9_TMPDIR}/.env.local"
+  printf '%s\n' '{"version":1,"port":24876,"token":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}' > "${CODEINFO2_TASK9_TMPDIR}/.codeinfo-host-browser.json"
+  : > "${CODEINFO2_TASK9_TMPDIR}/docker-compose.yml"
+  for args in 'playwright-mcp' '--no-deps playwright-mcp' '--no-deps server playwright-mcp' '--no-deps' '--no-deps server'; do
+    : > "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    run env CODEINFO_DOCKER_BIN="${CODEINFO2_DOCKER_FIXTURE_BIN}" \
+      CODEINFO_TEST_DOCKER_COMPOSE_CONFIG_JSON="${CODEINFO2_COMPOSE_FIXTURE_DIR}/host-network-local-valid.json" \
+      CODEINFO_TEST_DOCKER_FIXTURE_LOG="${CODEINFO_TEST_DOCKER_FIXTURE_LOG}" \
+      CODEINFO_TEST_DISABLE_REAL_PORT_CHECKS=1 CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1 \
+      bash "${CODEINFO2_REPO_ROOT}/scripts/docker-compose-with-env.sh" \
+      -f "${CODEINFO2_TASK9_TMPDIR}/docker-compose.yml" up -d ${args}
+    assert_success
+    run grep -F 'docker-compose.host-browser.yml' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    assert_failure
+  done
+
+}
+
+@test "implicit plain main enables the host-browser overlay" {
+  printf '%s\n' 'CODEINFO_BROWSER_RENDERER=host_browser' > "${CODEINFO2_TASK9_TMPDIR}/.env.local"
+  printf '%s\n' '{"version":1,"port":24876,"token":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}' > "${CODEINFO2_TASK9_TMPDIR}/.codeinfo-host-browser.json"
+  : > "${CODEINFO2_TASK9_TMPDIR}/docker-compose.yml"
+  cd "${CODEINFO2_TASK9_TMPDIR}"
+  run env CODEINFO_DOCKER_BIN="${CODEINFO2_DOCKER_FIXTURE_BIN}" \
+    CODEINFO_TEST_DOCKER_COMPOSE_CONFIG_JSON="${CODEINFO2_COMPOSE_FIXTURE_DIR}/host-network-local-valid.json" \
+    CODEINFO_TEST_DOCKER_FIXTURE_LOG="${CODEINFO_TEST_DOCKER_FIXTURE_LOG}" \
+    CODEINFO_TEST_DISABLE_REAL_PORT_CHECKS=1 CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1 \
+    bash "${CODEINFO2_REPO_ROOT}/scripts/docker-compose-with-env.sh" up -d
+  assert_success
+  run grep -F -- "-f docker-compose.yml -f ${CODEINFO2_TASK9_TMPDIR}/docker-compose.host-browser.yml up -d" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+  assert_success
+}
+
+@test "implicit Compose selections and custom explicit paths are never replaced by host-browser overlay" {
+  printf '%s\n' 'CODEINFO_BROWSER_RENDERER=host_browser' > "${CODEINFO2_TASK9_TMPDIR}/.env.local"
+  printf '%s\n' '{"version":1,"port":24876,"token":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}' > "${CODEINFO2_TASK9_TMPDIR}/.codeinfo-host-browser.json"
+  : > "${CODEINFO2_TASK9_TMPDIR}/docker-compose.yml"
+  cd "${CODEINFO2_TASK9_TMPDIR}"
+  for selection in compose_file override custom preferred_base project_directory; do
+    rm -f "${CODEINFO2_TASK9_TMPDIR}/compose.override.yml" "${CODEINFO2_TASK9_TMPDIR}/compose.yaml"
+    environment=''
+    args=()
+    case "${selection}" in
+      compose_file) environment='COMPOSE_FILE=other.yml' ;;
+      override) : > "${CODEINFO2_TASK9_TMPDIR}/compose.override.yml" ;;
+      custom) args=(-f /tmp/custom/docker-compose.yml) ;;
+      preferred_base) : > "${CODEINFO2_TASK9_TMPDIR}/compose.yaml" ;;
+      project_directory) args=(--project-directory /tmp) ;;
+    esac
+    : > "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    run env CODEINFO_DOCKER_BIN="${CODEINFO2_DOCKER_FIXTURE_BIN}" \
+      CODEINFO_TEST_DOCKER_COMPOSE_CONFIG_JSON="${CODEINFO2_COMPOSE_FIXTURE_DIR}/host-network-local-valid.json" \
+      CODEINFO_TEST_DOCKER_FIXTURE_LOG="${CODEINFO_TEST_DOCKER_FIXTURE_LOG}" \
+      CODEINFO_TEST_DOCKER_COMPOSE_ENVIRONMENT_OUTPUT="${environment}" \
+      CODEINFO_TEST_DISABLE_REAL_PORT_CHECKS=1 CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1 \
+      bash "${CODEINFO2_REPO_ROOT}/scripts/docker-compose-with-env.sh" "${args[@]}" up -d
+    assert_success
+    run grep -F 'docker-compose.host-browser.yml' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    assert_failure
+  done
+}
+
+@test "host-browser leaves multiple explicit Compose files and their arguments intact" {
+  printf '%s\n' 'CODEINFO_BROWSER_RENDERER=host_browser' > "${CODEINFO2_TASK9_TMPDIR}/.env.local"
+  : > "${CODEINFO2_TASK9_TMPDIR}/docker-compose.yml"
+  : > "${CODEINFO2_TASK9_TMPDIR}/docker-compose.local.yml"
+  local base form
+  local -a args
+  for base in docker-compose.yml docker-compose.local.yml; do
+    for form in short long equals attached attached_equals mixed; do
+      case "${form}" in
+        short) args=(-f "${CODEINFO2_TASK9_TMPDIR}/${base}" -f 'custom overlay.yml') ;;
+        long) args=(--file "${CODEINFO2_TASK9_TMPDIR}/${base}" --file 'custom overlay.yml') ;;
+        equals) args=("--file=${CODEINFO2_TASK9_TMPDIR}/${base}" '--file=custom overlay.yml') ;;
+        attached) args=("-f${CODEINFO2_TASK9_TMPDIR}/${base}" '-fcustom overlay.yml') ;;
+        attached_equals) args=("-f=${CODEINFO2_TASK9_TMPDIR}/${base}" '-f=custom overlay.yml') ;;
+        mixed) args=(-f "${CODEINFO2_TASK9_TMPDIR}/${base}" '-f=custom overlay.yml') ;;
+      esac
+      : > "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+      run env CODEINFO_DOCKER_BIN="${CODEINFO2_DOCKER_FIXTURE_BIN}" \
+        CODEINFO_TEST_DOCKER_COMPOSE_CONFIG_JSON="${CODEINFO2_COMPOSE_FIXTURE_DIR}/host-network-local-valid.json" \
+        CODEINFO_TEST_DOCKER_FIXTURE_LOG="${CODEINFO_TEST_DOCKER_FIXTURE_LOG}" \
+        CODEINFO_TEST_DISABLE_REAL_PORT_CHECKS=1 CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1 \
+        bash "${CODEINFO2_REPO_ROOT}/scripts/docker-compose-with-env.sh" "${args[@]}" up -d
+      assert_success
+      assert_output --partial 'host-browser overlay skipped'
+      run grep -F -- "compose ${args[*]} up -d" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+      assert_success
+      run grep -F -- 'docker-compose.host-browser.yml' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+      assert_failure
+      run grep -F -- 'codeinfo2-host-browser-probe-' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+      assert_failure
+    done
+  done
+}
+
+@test "invalid host-browser probe ports fall back to CPU" {
+  local host_browser_test_token=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  printf '%s\n' 'CODEINFO_BROWSER_RENDERER=host_browser' > "${CODEINFO2_TASK9_TMPDIR}/.env.local"
+  printf '{"version":1,"port":24876,"token":"%s"}\n' "${host_browser_test_token}" > "${CODEINFO2_TASK9_TMPDIR}/.codeinfo-host-browser.json"
+  local probe_name
+  for port in 0 65536 invalid untrusted-probe-output; do
+    : > "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    codeinfo2_run_compose_wrapper docker-compose.yml host-network-local-valid.json \
+      CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1 "CODEINFO_TEST_HOST_BROWSER_PROBE_STDOUT=${port}"
+    assert_success
+    assert_output --partial 'invalid port'
+    assert_output --partial 'using CPU'
+    refute_output --partial 'untrusted-probe-output'
+    refute_output --partial "${host_browser_test_token}"
+    probe_name="$(awk '$1 == "run" && $2 == "--rm" && $3 == "--name" { print $4 }' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}")"
+    [[ "${probe_name}" == codeinfo2-host-browser-probe-* ]]
+    [ "$(grep -c '^rm ' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}")" -eq 1 ]
+    run grep -Fx -- "rm -f ${probe_name}" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    assert_success
+    run grep -F -- 'docker-compose.host-browser.yml' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+    assert_failure
+  done
+}
+
+@test "missing host-browser state falls back to CPU without an overlay or probe" {
+  printf '%s\n' 'CODEINFO_BROWSER_RENDERER=host_browser' > "${CODEINFO2_TASK9_TMPDIR}/.env.local"
+  codeinfo2_run_compose_wrapper docker-compose.yml host-network-local-valid.json CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1
+  assert_success
+  assert_output --partial 'host-browser state is unavailable; using CPU'
+  run grep -F -- 'docker-compose.host-browser.yml' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+  assert_failure
+  run grep -F -- 'codeinfo2-host-browser-probe-' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+  assert_failure
+  run grep -F -- '--gpus all' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+  assert_failure
+}
+
+@test "Docker failure during host-browser probe falls back to CPU without the overlay" {
+  local host_browser_test_token=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  printf '%s\n' 'CODEINFO_BROWSER_RENDERER=host_browser' > "${CODEINFO2_TASK9_TMPDIR}/.env.local"
+  printf '{"version":1,"port":24876,"token":"%s"}\n' "${host_browser_test_token}" > "${CODEINFO2_TASK9_TMPDIR}/.codeinfo-host-browser.json"
+  codeinfo2_run_compose_wrapper docker-compose.local.yml host-network-local-valid.json \
+    CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1 CODEINFO_TEST_HOST_BROWSER_PROBE_EXIT_CODE=125 \
+    CODEINFO_TEST_HOST_BROWSER_PROBE_STDOUT=untrusted-probe-output CODEINFO_TEST_HOST_BROWSER_PROBE_STDERR=untrusted-docker-error
+  assert_success
+  assert_output --partial 'exit 125'
+  assert_output --partial 'using CPU'
+  refute_output --partial 'untrusted-probe-output'
+  refute_output --partial 'untrusted-docker-error'
+  refute_output --partial "${host_browser_test_token}"
+  local probe_name
+  probe_name="$(awk '$1 == "run" && $2 == "--rm" && $3 == "--name" { print $4 }' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}")"
+  [[ "${probe_name}" == codeinfo2-host-browser-probe-* ]]
+  [ "$(grep -c '^rm ' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}")" -eq 1 ]
+  run grep -Fx -- "rm -f ${probe_name}" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+  assert_success
+  run grep -F -- 'docker-compose.host-browser.yml' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+  assert_failure
+  run grep -F -- '--network host' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+  assert_success
+  run grep -F -- '--gpus all' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+  assert_failure
+  run grep -F -- "${host_browser_test_token}" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+  assert_failure
+}
+
+@test "host-browser helper failures report classified CPU fallback" {
+  printf '%s\n' 'CODEINFO_BROWSER_RENDERER=host_browser' > "${CODEINFO2_TASK9_TMPDIR}/.env.local"
+  printf '%s\n' '{"version":1,"port":24876,"token":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}' > "${CODEINFO2_TASK9_TMPDIR}/.codeinfo-host-browser.json"
+  local code reason
+  for code in 2 6 7; do
+    case "${code}" in
+      2) reason='invalid host-browser state' ;;
+      6) reason='health request timed out after 2500ms' ;;
+      7) reason='authentication rejected' ;;
+    esac
+    codeinfo2_run_compose_wrapper docker-compose.yml host-network-local-valid.json \
+      CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1 "CODEINFO_TEST_HOST_BROWSER_PROBE_EXIT_CODE=${code}"
+    assert_success
+    assert_output --partial "${reason}"
+    assert_output --partial 'using CPU'
+  done
+}
+
+@test "failed host-browser cleanup retries the exact probe and warns without Docker output" {
+  local host_browser_test_token=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  printf '%s\n' 'CODEINFO_BROWSER_RENDERER=host_browser' > "${CODEINFO2_TASK9_TMPDIR}/.env.local"
+  printf '{"version":1,"port":24876,"token":"%s"}\n' "${host_browser_test_token}" > "${CODEINFO2_TASK9_TMPDIR}/.codeinfo-host-browser.json"
+  codeinfo2_run_compose_wrapper docker-compose.yml host-network-local-valid.json \
+    CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1 CODEINFO_TEST_HOST_BROWSER_PROBE_EXIT_CODE=125 \
+    CODEINFO_TEST_DOCKER_RM_EXIT_CODE=1 CODEINFO_TEST_DOCKER_RM_STDOUT=untrusted-cleanup-output
+  assert_success
+  assert_output --partial 'exit 125'
+  assert_output --partial 'using CPU'
+  assert_output --partial 'cleanup'
+  refute_output --partial 'untrusted-cleanup-output'
+  refute_output --partial "${host_browser_test_token}"
+  local probe_name
+  probe_name="$(awk '$1 == "run" && $2 == "--rm" && $3 == "--name" { print $4 }' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}")"
+  [[ "${probe_name}" == codeinfo2-host-browser-probe-* ]]
+  assert_output --partial "${probe_name}"
+  [ "$(grep -c '^rm ' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}")" -eq 2 ]
+  [ "$(grep -Fxc -- "rm -f ${probe_name}" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}")" -eq 2 ]
+  run grep -F -- 'docker-compose.host-browser.yml' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+  assert_failure
+}
+
+@test "host-browser selection does not affect the E2E Compose workflow" {
+  local host_browser_test_token=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  printf '%s\n' 'CODEINFO_BROWSER_RENDERER=host_browser' > "${CODEINFO2_TASK9_TMPDIR}/.env.local"
+  printf '{"version":1,"port":24876,"token":"%s"}\n' "${host_browser_test_token}" > "${CODEINFO2_TASK9_TMPDIR}/.codeinfo-host-browser.json"
+  codeinfo2_run_compose_wrapper docker-compose.e2e.yml host-network-e2e-valid.json CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1
+  assert_success
+  run grep -F -- 'docker-compose.host-browser.yml' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+  assert_failure
+  run grep -F -- 'codeinfo2-host-browser-probe-' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+  assert_failure
+  run grep -F -- '--gpus all' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+  assert_failure
+}
+
 @test "unknown renderer warns and uses CPU" {
   printf '%s\n' 'CODEINFO_BROWSER_RENDERER=unknown' > "${CODEINFO2_TASK9_TMPDIR}/.env.local"
   codeinfo2_run_compose_wrapper docker-compose.yml host-network-local-valid.json CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1
@@ -151,6 +478,14 @@ codeinfo2_run_compose_wrapper() {
   local compose_file="$1"
   local compose_fixture="$2"
   shift 2
+  if [ -f "${CODEINFO2_TASK9_TMPDIR}/.env.local" ] &&
+    grep -q '^CODEINFO_BROWSER_RENDERER=host_browser' "${CODEINFO2_TASK9_TMPDIR}/.env.local"; then
+    case "${compose_file}" in
+      docker-compose.yml | docker-compose.local.yml)
+        : > "${CODEINFO2_TASK9_TMPDIR}/${compose_file}"
+        compose_file="${CODEINFO2_TASK9_TMPDIR}/${compose_file}" ;;
+    esac
+  fi
 
   run env \
     CODEINFO_DOCKER_BIN="${CODEINFO2_DOCKER_FIXTURE_BIN}" \
@@ -369,6 +704,27 @@ EOF
     run grep -F 'docker-compose.optional-share.yml up -d' "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
     assert_success
   done
+}
+
+@test "host-browser preserves the wrapper-added optional share overlay" {
+  local share_path="${CODEINFO2_TASK9_TMPDIR}/network share"
+  local fixture_bin="${CODEINFO2_TASK9_TMPDIR}/bin"
+  mkdir -p "${share_path}" "${fixture_bin}"
+  cat > "${fixture_bin}/findmnt" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' '{"filesystems":[{"source":"\\x5c\\x5cfileserver\\x5cShared","fstype":"9p","options":"rw,relatime,aname=drvfs;path=UNC\\x5cfileserver\\x5cShared;uid=1000"}]}'
+EOF
+  chmod +x "${fixture_bin}/findmnt"
+  codeinfo2_make_linux_share_fixture "${fixture_bin}"
+  printf '%s\n' 'CODEINFO_BROWSER_RENDERER=host_browser' > "${CODEINFO2_TASK9_TMPDIR}/.env.local"
+  printf '%s\n' '{"version":1,"port":24876,"token":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}' > "${CODEINFO2_TASK9_TMPDIR}/.codeinfo-host-browser.json"
+  codeinfo2_run_compose_wrapper docker-compose.local.yml host-network-local-valid.json \
+    CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1 CODEINFO_TEST_HOST_BROWSER_PROBE_STDOUT=24876 \
+    "PATH=${fixture_bin}:${PATH}" "NODE_OPTIONS=--require=${fixture_bin}/linux.cjs" \
+    "CODEINFO_TEST_DOCKER_COMPOSE_ENVIRONMENT_OUTPUT=CODEINFO_OPTIONAL_SHARE_PATH=${share_path}"
+  assert_success
+  run grep -F -- "-f ${CODEINFO2_REPO_ROOT}/docker-compose.optional-share.yml -f ${CODEINFO2_TASK9_TMPDIR}/docker-compose.host-browser.yml up -d" "${CODEINFO_TEST_DOCKER_FIXTURE_LOG}"
+  assert_success
 }
 
 @test "optional local share rejects 9p mounts with incorrect UNC or drvfs metadata" {
@@ -643,7 +999,8 @@ EOF
   codeinfo2_run_compose_wrapper \
     docker-compose.local.yml \
     host-network-local-valid.json \
-    CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1
+    CODEINFO_HOST_NETWORK_SUPPORTED_OVERRIDE=1 \
+    CHROME_REMOTE_DEBUG_PORT=2923 CODEINFO_HOST_BROWSER_SCOPE=local
 
   assert_success
   assert_output --partial "\"checkedPorts\":[5510,5511,5512,9222,8931]"

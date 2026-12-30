@@ -5,6 +5,7 @@ if [ "${CODEINFO_BROWSER_RENDERER:-cpu}" != "nvidia_wsl" ]; then
   CHROME_BIN="${CHROME_BIN:-/usr/bin/chromium}"
 fi
 CHROME_REMOTE_DEBUG_PORT="${CHROME_REMOTE_DEBUG_PORT:-9222}"
+export CHROME_REMOTE_DEBUG_PORT
 CHROME_REMOTE_DEBUG_ADDRESS="${CHROME_REMOTE_DEBUG_ADDRESS:-0.0.0.0}"
 CHROME_USER_DATA_DIR="${CHROME_USER_DATA_DIR:-/tmp/chrome-profile}"
 CHROME_HEADLESS="${CHROME_HEADLESS:-true}"
@@ -133,7 +134,24 @@ run_copilot_seed_import() {
   printf 'story.0000056.task04.copilot_seed_import %s\n' "$seed_result_json"
 }
 
-if [ "${CODEINFO_BROWSER_RENDERER:-cpu}" = "nvidia_wsl" ] && [ -z "${CHROME_BIN:-}" ] || [ -x "${CHROME_BIN:-}" ]; then
+if [ "${CODEINFO_BROWSER_RENDERER:-cpu}" = "host_browser" ]; then
+  relay_ready_dir="$(mktemp -d)"
+  mkfifo "${relay_ready_dir}/ready"
+  CHROME_REMOTE_DEBUG_PORT="$CHROME_REMOTE_DEBUG_PORT" \
+    node /app/browser/host-browser-relay.mjs >"${relay_ready_dir}/ready" 2>/tmp/chrome-devtools.log &
+  relay_pid=$!
+  relay_ready=""
+  IFS= read -r relay_ready < "${relay_ready_dir}/ready" || true
+  rm -f "${relay_ready_dir}/ready"
+  rmdir "$relay_ready_dir"
+  if [ "$relay_ready" != "Host browser relay listening on 127.0.0.1:${CHROME_REMOTE_DEBUG_PORT}" ]; then
+    echo "CODEINFO startup failed: host browser relay could not bind port ${CHROME_REMOTE_DEBUG_PORT}" >&2
+    cat /tmp/chrome-devtools.log >&2
+    kill "$relay_pid" 2>/dev/null || true
+    wait "$relay_pid" 2>/dev/null || true
+    exit 1
+  fi
+elif [ "${CODEINFO_BROWSER_RENDERER:-cpu}" = "nvidia_wsl" ] && [ -z "${CHROME_BIN:-}" ] || [ -x "${CHROME_BIN:-}" ]; then
   CHROME_BIN="${CHROME_BIN:-}" \
     CHROME_REMOTE_DEBUG_PORT="$CHROME_REMOTE_DEBUG_PORT" \
     CHROME_REMOTE_DEBUG_ADDRESS="$CHROME_REMOTE_DEBUG_ADDRESS" \

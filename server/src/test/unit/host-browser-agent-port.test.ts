@@ -123,9 +123,15 @@ test('manual agents resolve Chrome DevTools URLs from the effective port', async
       { required: true },
     );
     assert.ok(config);
-    for (const port of ['2947', '9222']) {
+    for (const [supplied, port] of [
+      [undefined, '9222'],
+      ['', '9222'],
+      ['   ', '9222'],
+      ['2947', '2947'],
+      ['9222', '9222'],
+    ]) {
       const normalized = normalizeCodeinfoRuntimeConfigPlaceholders(config, {
-        CHROME_REMOTE_DEBUG_PORT: port,
+        ...(supplied === undefined ? {} : { CHROME_REMOTE_DEBUG_PORT: supplied }),
         CODEINFO_CHAT_MCP_PORT: '5011',
         CODEINFO_AGENTS_MCP_PORT: '5012',
         CODEINFO_PLAYWRIGHT_MCP_URL: 'http://localhost:8931/mcp',

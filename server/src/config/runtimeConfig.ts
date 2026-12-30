@@ -629,7 +629,10 @@ function replaceCodeinfoEnvPlaceholdersInString(
     if (REQUIRED_MCP_PLACEHOLDER_KEYS.has(key)) {
       return resolveRequiredCodeinfoPlaceholderValue(key, env);
     }
-    return getUsableCodeinfoEnvValue(key, env) ?? match;
+    return (
+      getUsableCodeinfoEnvValue(key, env) ??
+      (key === 'CHROME_REMOTE_DEBUG_PORT' ? '9222' : match)
+    );
   });
 }
 

@@ -104,17 +104,22 @@ test('entrypoint fails before starting the server when the relay cannot bind', a
   }
 });
 
-test('main manual agents resolve Chrome DevTools URLs from the effective port', async () => {
-  for (const agent of [
-    'copilot_manual_agent',
-    'manual_testing_agent',
-    'research_agent',
-    'research_agent_lite',
-    'research_agent_max',
-    'research_agent_med',
+test('manual agents resolve Chrome DevTools URLs from the effective port', async () => {
+  for (const location of [
+    'manual_testing/codeinfo_agents/copilot_manual_agent',
+    'manual_testing/codeinfo_agents/manual_testing_agent',
+    'manual_testing/codeinfo_agents/research_agent',
+    'manual_testing/codeinfo_agents/research_agent_lite',
+    'manual_testing/codeinfo_agents/research_agent_max',
+    'manual_testing/codeinfo_agents/research_agent_med',
+    'codeinfo_agents/manual_testing_agent',
+    'codeinfo_agents/research_agent',
+    'codeinfo_agents/research_agent_lite',
+    'codeinfo_agents/research_agent_max',
+    'codeinfo_agents/research_agent_med',
   ]) {
     const config = await readAndNormalizeRuntimeTomlConfig(
-      path.join(root, 'manual_testing/codeinfo_agents', agent, 'config.toml'),
+      path.join(root, location, 'config.toml'),
       { required: true },
     );
     assert.ok(config);
@@ -133,7 +138,7 @@ test('main manual agents resolve Chrome DevTools URLs from the effective port', 
         servers['chrome-devtools'].args.includes(
           `--browser-url=http://localhost:${port}`,
         ),
-        agent,
+        location,
       );
     }
   }

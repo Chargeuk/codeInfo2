@@ -83,8 +83,11 @@ case "${1:-}" in
   run)
     run_args=" $* "
     if [[ "${run_args}" == *"--name codeinfo2-host-browser-probe-"* ]]; then
-      printf '%s' "${CODEINFO_TEST_DOCKER_RUN_STDOUT:-24876}"
-      exit "${CODEINFO_TEST_DOCKER_RUN_EXIT_CODE:-0}"
+      if [ -n "${CODEINFO_TEST_HOST_BROWSER_PROBE_STDERR:-}" ]; then
+        printf '%s\n' "${CODEINFO_TEST_HOST_BROWSER_PROBE_STDERR}" >&2
+      fi
+      printf '%s' "${CODEINFO_TEST_HOST_BROWSER_PROBE_STDOUT:-24876}"
+      exit "${CODEINFO_TEST_HOST_BROWSER_PROBE_EXIT_CODE:-0}"
     fi
     if [[ "${run_args}" == *" --pull never "* ]] && [[ "${run_args}" == *" --network host "* ]]; then
       if [ -n "${CODEINFO_TEST_RELAY_PORT_EXIT_CODE:-}" ]; then

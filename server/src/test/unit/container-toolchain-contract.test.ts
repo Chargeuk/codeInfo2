@@ -75,11 +75,11 @@ test('locked Playwright CLI and image-persisted browser/OS install precede volat
     assert.ok(browser < server.indexOf(marker), marker);
   }
   assert.match(server, /ENV PLAYWRIGHT_BROWSERS_PATH=\/ms-playwright/u);
-  assert.match(server, /version !== '1\.56\.1'/u);
+  assert.match(server, /version !== '1\.58\.2'/u);
   assert.doesNotMatch(server, /npx .*playwright|target=\/ms-playwright/u);
   const lock = JSON.parse(read('package-lock.json'));
-  assert.equal(lock.packages['node_modules/playwright'].version, '1.56.1');
-  assert.equal(lock.packages['node_modules/playwright-core'].version, '1.56.1');
+  assert.equal(lock.packages['node_modules/playwright'].version, '1.58.2');
+  assert.equal(lock.packages['node_modules/playwright-core'].version, '1.58.2');
 });
 
 test('global npm/Python and pip bootstrap are pinned while required provider versions remain intact', () => {

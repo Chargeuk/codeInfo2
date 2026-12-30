@@ -250,7 +250,7 @@ RUN chmod 755 /usr/local/bin/codeinfo-prepare-rust-homes
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 COPY --from=deps /app/node_modules/playwright /opt/playwright/node_modules/playwright
 COPY --from=deps /app/node_modules/playwright-core /opt/playwright/node_modules/playwright-core
-RUN node -e "if (require('/opt/playwright/node_modules/playwright/package.json').version !== '1.56.1') process.exit(1)" && \
+RUN node -e "if (require('/opt/playwright/node_modules/playwright/package.json').version !== '1.58.2') process.exit(1)" && \
     node /opt/playwright/node_modules/playwright/cli.js install --with-deps chromium
 
 # Shared, offline browser initialization; normal pages keep their native XR APIs.

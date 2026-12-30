@@ -53,6 +53,7 @@ process.stdout.write(timeZone || "UTC");
 }
 
 PORT_PROBE_LAST_ERROR=""
+LOCAL_CHROME_REMOTE_DEBUG_PORT=9222
 
 json_bool() {
   case "${1:-}" in
@@ -656,12 +657,17 @@ const [docker, name, image, statePath, address] = process.argv.slice(1);
 const script = `
 import { readFile } from "node:fs/promises";
 import { isIP } from "node:net";
+let signal;
 try {
-  const state = JSON.parse(await readFile("/run/codeinfo/host-browser.json", "utf8"));
-  if (state.version !== 1 || !Number.isInteger(state.port) || state.port < 1 || state.port > 65535 || typeof state.token !== "string" || !/^[a-f0-9]{64}$/.test(state.token)) process.exit(2);
+  let state;
+  try { state = JSON.parse(await readFile("/run/codeinfo/host-browser.json", "utf8")); }
+  catch { process.exit(2); }
+  if (!state || state.version !== 1 || !Number.isInteger(state.port) || state.port < 1 || state.port > 65535 || typeof state.token !== "string" || !/^[a-f0-9]{64}$/.test(state.token)) process.exit(2);
   const host = ${JSON.stringify(address)};
   const authority = isIP(host) === 6 ? "[" + host + "]" : host;
-  const response = await fetch("http://" + authority + ":" + state.port + "/health", { headers: { authorization: "Bearer " + state.token }, redirect: "error", signal: AbortSignal.timeout(2500) });
+  signal = AbortSignal.timeout(2500);
+  const response = await fetch("http://" + authority + ":" + state.port + "/health", { headers: { authorization: "Bearer " + state.token }, redirect: "error", signal });
+  if (response.status === 401 || response.status === 403) process.exit(7);
   if (response.status !== 200 || Number(response.headers.get("content-length") || 0) > 1024) process.exit(3);
   const reader = response.body.getReader();
   const chunks = [];
@@ -673,22 +679,40 @@ try {
     if (size > 1024) { await reader.cancel(); process.exit(3); }
     chunks.push(value);
   }
-  const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  if (body.version !== 1) process.exit(4);
+  let body;
+  try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+  catch { process.exit(4); }
+  if (!body || body.version !== 1) process.exit(4);
   process.stdout.write(String(state.port));
-} catch { process.exit(5); }
+} catch { process.exit(signal?.aborted ? 6 : 5); }
 `;
 const args = ["run", "--rm", "--name", name, "--pull", "never", "--network", "host", "--mount", `type=bind,src=${statePath},dst=/run/codeinfo/host-browser.json,readonly`, "--entrypoint", "node", image, "--input-type=module", "-e", script];
-const result = spawnSync(docker, args, { encoding: "utf8", timeout: 5000, maxBuffer: 1024, stdio: ["ignore", "pipe", "ignore"] });
+const result = spawnSync(docker, args, { encoding: "utf8", timeout: 30000, killSignal: "SIGKILL", maxBuffer: 1024, stdio: ["ignore", "pipe", "ignore"] });
 const port = (result.stdout || "").trim();
 const numericPort = /^[0-9]{1,5}$/.test(port) ? Number(port) : 0;
-if (result.status !== 0 || numericPort < 1 || numericPort > 65535) {
-  spawnSync(docker, ["rm", "-f", name], { timeout: 3000, stdio: "ignore" });
+if (result.error || result.status !== 0 || numericPort < 1 || numericPort > 65535) {
+  let reason;
+  if (result.error?.code === "ETIMEDOUT") reason = "host-browser probe timed out after 30s";
+  else if (result.error) reason = "host-browser Docker spawn failed";
+  else if (result.status === 2) reason = "invalid host-browser state";
+  else if (result.status === 3) reason = "host-browser health response failed";
+  else if (result.status === 4) reason = "invalid host-browser health response";
+  else if (result.status === 5) reason = "host-browser health request failed";
+  else if (result.status === 6) reason = "host-browser health request timed out after 2500ms";
+  else if (result.status === 7) reason = "host-browser authentication rejected (401 or 403)";
+  else if (result.status !== 0) reason = Number.isInteger(result.status) ? `host-browser Docker probe failed (exit ${result.status})` : "host-browser Docker probe terminated";
+  else reason = "invalid port from host-browser probe";
+  console.error(`Warning: ${reason}; using CPU.`);
+  let cleaned = false;
+  for (let attempt = 0; attempt < 2 && !cleaned; attempt++) {
+    const cleanup = spawnSync(docker, ["rm", "-f", name], { encoding: "utf8", timeout: 10000, killSignal: "SIGKILL", maxBuffer: 4096, stdio: ["ignore", "ignore", "pipe"] });
+    cleaned = !cleanup.error && (cleanup.status === 0 || (cleanup.status !== null && (cleanup.stderr || "").trim() === `Error response from daemon: No such container: ${name}`));
+  }
+  if (!cleaned) console.error(`Warning: host-browser probe cleanup unresolved for ${name}.`);
   process.exit(1);
 }
 process.stdout.write(port);
 ' "${DOCKER_BIN}" "${probe_name}" "${image}" "${repo_root}/.codeinfo-host-browser.json" "${host_address}")"; then
-    printf '%s\n' 'Warning: authenticated host-browser health check failed or the server image is unavailable; using CPU. Start the host-browser broker and retry.' >&2
     return 0
   fi
 
@@ -703,10 +727,9 @@ process.stdout.write(crypto.createHash("sha256").update(state.token).digest("hex
     printf '%s\n' 'Warning: host-browser state changed during startup; using CPU. Start the host-browser broker and retry.' >&2
     return 0
   fi
-  local relay_port=9222
-  if [ "${profile}" = "main" ]; then
-    relay_port="$(select_host_browser_port "${image}")" || return 1
-  fi
+  local relay_port
+  relay_port="$(select_host_browser_port "${image}")" || return 1
+  if [ "${profile}" = "local" ]; then LOCAL_CHROME_REMOTE_DEBUG_PORT="${relay_port}"; fi
   export CHROME_REMOTE_DEBUG_PORT="${relay_port}"
   export CODEINFO_HOST_BROWSER_URL="http://${host_authority}:${host_port}"
   export CODEINFO_HOST_BROWSER_SCOPE="${profile}"
@@ -890,7 +913,7 @@ determine_checked_ports_csv() {
   case "${compose_profile}" in
     local)
       if [[ "${host_network_services}" == *,server,* ]]; then
-        checked_ports="5510,5511,5512,9222"
+        checked_ports="5510,5511,5512,${LOCAL_CHROME_REMOTE_DEBUG_PORT}"
       fi
       if [[ "${host_network_services}" == *,playwright-mcp,* ]]; then
         checked_ports="${checked_ports:+${checked_ports},}8931"
@@ -1220,14 +1243,14 @@ run_compose_preflight_if_needed() {
 
   if [ "${compose_profile}" = "local" ] && [ "${host_network_service_count}" -gt 0 ] && [ "${server_service_present}" = "true" ]; then
     case ",${checked_ports_csv}," in
-      *,9222,*)
+      *,"${LOCAL_CHROME_REMOTE_DEBUG_PORT}",*)
         ;;
       *)
         fail_preflight \
           "${compose_file_display}" \
           "${playwright_service_present}" \
           "${checked_ports_csv}" \
-          "CODEINFO compose preflight failed for ${compose_file_display} service server: the local host-network manual-testing contract must keep Chrome DevTools on port 9222."
+          "CODEINFO compose preflight failed for ${compose_file_display} service server: the local host-network manual-testing contract must keep Chrome DevTools on port ${LOCAL_CHROME_REMOTE_DEBUG_PORT}."
         ;;
     esac
   fi

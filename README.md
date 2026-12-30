@@ -144,7 +144,7 @@ Corporate certificate directory requirements:
 Server and client images target the verified multiarch Node 24.22.3 Bookworm-slim
 digest. Workspace dependency installs cache `/root/.npm` downloads before source
 copies. The server runtime keeps pinned Python/global npm tools, image-persisted
-Playwright 1.56.1
+Playwright 1.58.2
 Chromium and the Rust 1.99.0/WASM toolchain ahead of volatile application copies.
 Rust homes live under `/opt` and remain usable with mounted provider homes and
 configured runtime UID overrides.
@@ -290,7 +290,7 @@ tested; the proof page records the Puppeteer runtime-home caveat.
 
 - The server container starts a headless Chrome instance on boot with remote debugging enabled. The isolated Playwright MCP service runs a separate browser.
 - Both browsers load the opt-in Meta Quest 3 WebXR test runtime before page scripts; native 2D behavior remains the default. See [browser VR testing](./browser/README.md) for enable/reset snippets, controls, and proof scope.
-- `docker-compose.local.yml` exposes the Chrome DevTools endpoint on port `9222` (e.g., `http://localhost:9222`) so an external DevTools MCP server can attach.
+- For the DevTools port selection, built-in client behavior, and discovery commands, see [browser rendering modes](./browser/README.md). Local container Chromium defaults to `9222` when host rendering is off.
 
 ## Agent folders (provider-neutral layout)
 

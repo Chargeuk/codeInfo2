@@ -1,4 +1,5 @@
 node_modules
+.codeinfo-host-browser.json
 tmp
 build
 dist

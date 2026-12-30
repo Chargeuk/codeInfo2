@@ -286,6 +286,58 @@ test('server Chromium selects the renderer while retaining XR initialization', a
   }
 });
 
+test('host Chromium uses an owned profile and loopback dynamic CDP without Linux graphics flags', async () => {
+  const module = await import(new URL('start-chromium.mjs', browserRoot).href);
+  const events: string[] = [];
+  const browserType = {
+    launchPersistentContext: async (
+      profile: string,
+      options: {
+        executablePath: string;
+        args: string[];
+        cdpPort: number;
+        chromiumSandbox: boolean;
+      },
+    ) => {
+      assert.equal(profile, '/owned/profile');
+      assert.equal(options.executablePath, '/host/chrome');
+      assert.equal(options.cdpPort, 0);
+      assert.equal(options.chromiumSandbox, true);
+      assert.ok(options.args.includes('--remote-debugging-address=127.0.0.1'));
+      assert.ok(options.args.includes('--enable-gpu'));
+      assert.ok(
+        !options.args.some((arg) => /swiftshader|use-angle|use-gl/u.test(arg)),
+      );
+      return {
+        addInitScript: async () => {
+          events.push('init');
+        },
+        pages: () => [
+          {
+            evaluate: async () => {
+              events.push('initial-tab');
+            },
+          },
+        ],
+      };
+    },
+  };
+  await module.startChromium(browserType, {
+    CODEINFO_BROWSER_RENDERER: 'host_browser',
+    CHROME_BIN: '/host/chrome',
+    CHROME_USER_DATA_DIR: '/owned/profile',
+    CHROME_REMOTE_DEBUG_PORT: '9222',
+    CHROME_REMOTE_DEBUG_ADDRESS: '0.0.0.0',
+  });
+  assert.deepEqual(events, ['init', 'initial-tab']);
+  await assert.rejects(
+    module.startChromium(browserType, {
+      CODEINFO_BROWSER_RENDERER: 'host_browser',
+    }),
+    /owned profile/u,
+  );
+});
+
 test('GPU MCP configuration selects full Chromium and permits software fallback', () => {
   const config = JSON.parse(
     fs.readFileSync(new URL('mcp.gpu.config.json', browserRoot), 'utf8'),

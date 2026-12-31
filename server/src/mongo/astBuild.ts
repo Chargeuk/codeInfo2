@@ -13,6 +13,9 @@ import type { AstCoverageRecord } from './repo.js';
 
 const STORAGE_ROOT_PREFIX = 'ast-build:';
 const CLEANUP_BATCH_SIZE = 500;
+// Keep the transaction and its $in filters bounded; large changes use a full build.
+const DELTA_MAX_PATHS = 100;
+export const DELTA_MAX_ROWS = 20000;
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
@@ -23,6 +26,48 @@ const readersByStorageRoot = new Map<string, number>();
 const deferredCleanupRoots = new Set<string>();
 let cleanupTail = Promise.resolve();
 let readersSelecting = 0;
+const snapshotGates = new Map<string, Promise<void>>();
+const snapshotDrainWaiters = new Set<() => void>();
+
+export type AstDelta = {
+  readonly activeStorageRoot: string;
+  readonly relPaths: string[];
+  readonly retainedFailedFileCount: number;
+  readonly expectedLastIndexedAt: Date;
+  readonly expectedFailedFileCount: number;
+  readonly expectedSupportedFileCount: number;
+};
+
+function notifySnapshotDrain() {
+  for (const notify of snapshotDrainWaiters) notify();
+}
+
+async function withSnapshotWrite<T>(
+  storageRoot: string,
+  write: () => Promise<T>,
+): Promise<T> {
+  while (snapshotGates.has(storageRoot)) await snapshotGates.get(storageRoot);
+  let openGate!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    openGate = resolve;
+  });
+  snapshotGates.set(storageRoot, gate);
+  try {
+    while (readersSelecting > 0 || readersByStorageRoot.has(storageRoot)) {
+      await new Promise<void>((resolve) => {
+        const notify = () => {
+          snapshotDrainWaiters.delete(notify);
+          resolve();
+        };
+        snapshotDrainWaiters.add(notify);
+      });
+    }
+    return await write();
+  } finally {
+    snapshotGates.delete(storageRoot);
+    openGate();
+  }
+}
 
 export class AstRebuildRequestError extends Error {
   constructor(message: string) {
@@ -73,20 +118,30 @@ export async function readAstSnapshot<
   select: () => Promise<Snapshot>,
   read: (snapshot: Snapshot) => Promise<Result>,
 ): Promise<Result> {
-  // Protect the time between Mongo selecting a coverage document and the
-  // caller pinning its storage root. Publication may finish in that interval.
-  readersSelecting += 1;
   let snapshot: Snapshot;
-  try {
-    snapshot = await select();
-    const { storageRoot } = snapshot;
-    readersByStorageRoot.set(
-      storageRoot,
-      (readersByStorageRoot.get(storageRoot) ?? 0) + 1,
-    );
-  } finally {
-    readersSelecting -= 1;
-    if (readersSelecting === 0) resumeDeferredCleanup();
+  for (;;) {
+    // Selection is globally counted because the target root is not known until
+    // select completes. Only readers of a gated storage root must wait.
+    readersSelecting += 1;
+    let gate: Promise<void> | undefined;
+    try {
+      snapshot = await select();
+      const { storageRoot } = snapshot;
+      gate = snapshotGates.get(storageRoot);
+      if (!gate) {
+        readersByStorageRoot.set(
+          storageRoot,
+          (readersByStorageRoot.get(storageRoot) ?? 0) + 1,
+        );
+      }
+    } finally {
+      readersSelecting -= 1;
+      if (readersSelecting === 0) resumeDeferredCleanup();
+      notifySnapshotDrain();
+    }
+    if (!gate) break;
+    await gate;
+    // Re-select because a full publication could have moved the pointer.
   }
 
   try {
@@ -97,6 +152,7 @@ export async function readAstSnapshot<
     if (count <= 1) {
       readersByStorageRoot.delete(storageRoot);
       resumeDeferredCleanup();
+      notifySnapshotDrain();
     } else {
       readersByStorageRoot.set(storageRoot, count - 1);
     }
@@ -176,17 +232,249 @@ export async function beginAstBuild(
   }
 }
 
+// Preflight before staging: the old supported paths must describe the published
+// coverage, and a missing Module for a previously indexed path means failure.
+export async function prepareAstDelta(
+  root: string,
+  previousPaths: string[],
+  relPaths: string[],
+): Promise<AstDelta | null> {
+  if (
+    mongoose.connection.readyState !== 1 ||
+    !isAbsolute(root) ||
+    activeBuilds.has(root)
+  )
+    return null;
+  const previous = new Set(previousPaths);
+  const touched = new Set(relPaths);
+  if (
+    previous.size !== previousPaths.length ||
+    touched.size !== relPaths.length ||
+    relPaths.length === 0 ||
+    relPaths.length > DELTA_MAX_PATHS ||
+    previousPaths.some((path) => !path || path.includes('\0')) ||
+    relPaths.some((path) => !path || path.includes('\0')) ||
+    relPaths.reduce((size, path) => size + Buffer.byteLength(path, 'utf8'), 0) >
+      65536
+  )
+    return null;
+  try {
+    const hello = await mongoose.connection.db!.admin().command({ hello: 1 });
+    if (
+      !hello.setName ||
+      !hello.logicalSessionTimeoutMinutes ||
+      hello.maxWireVersion < 7
+    )
+      return null;
+    const current = await readCoverage(root);
+    if (
+      !current ||
+      current.privateBuildOnly ||
+      current.rebuildRequired ||
+      current.buildingStorageRoot ||
+      !current.activeStorageRoot ||
+      !belongsToRoot(root, current.activeStorageRoot) ||
+      !(current.lastIndexedAt instanceof Date) ||
+      Number.isNaN(current.lastIndexedAt.getTime()) ||
+      current.supportedFileCount !== previous.size ||
+      !Number.isSafeInteger(current.failedFileCount) ||
+      current.failedFileCount < 0 ||
+      current.failedFileCount > previous.size
+    )
+      return null;
+    const oldTouched = relPaths.filter((path) => previous.has(path));
+    const modules = await AstSymbolModel.find({
+      root: current.activeStorageRoot,
+      relPath: { $in: oldTouched },
+      kind: 'Module',
+      $expr: { $eq: ['$name', '$relPath'] },
+    })
+      .select({ relPath: 1 })
+      .limit(oldTouched.length + 1)
+      .lean()
+      .exec();
+    const successful = new Set(modules.map((module) => module.relPath));
+    if (successful.size !== modules.length) return null;
+    const touchedFailures = oldTouched.length - successful.size;
+    const retainedFailedFileCount = current.failedFileCount - touchedFailures;
+    if (
+      retainedFailedFileCount < 0 ||
+      retainedFailedFileCount > previous.size - oldTouched.length
+    )
+      return null;
+    const countRows = async <T>(model: Model<T>) =>
+      model
+        .countDocuments({
+          root: current.activeStorageRoot,
+          relPath: { $in: relPaths },
+        })
+        .limit(DELTA_MAX_ROWS + 1)
+        .exec();
+    if (
+      (await countRows(AstSymbolModel)) > DELTA_MAX_ROWS ||
+      (await countRows(AstEdgeModel)) > DELTA_MAX_ROWS ||
+      (await countRows(AstReferenceModel)) > DELTA_MAX_ROWS ||
+      (await countRows(AstModuleImportModel)) > DELTA_MAX_ROWS
+    )
+      return null;
+    return {
+      activeStorageRoot: current.activeStorageRoot,
+      relPaths: [...relPaths],
+      retainedFailedFileCount,
+      expectedLastIndexedAt: current.lastIndexedAt,
+      expectedFailedFileCount: current.failedFileCount,
+      expectedSupportedFileCount: current.supportedFileCount,
+    };
+  } catch {
+    return null;
+  }
+}
+
+class AstDeltaCancelled extends Error {}
+
+async function publishAstDelta(
+  root: string,
+  storageRoot: string,
+  coverage: AstCoverageRecord,
+  delta: AstDelta,
+  shouldCancel?: () => boolean,
+): Promise<boolean> {
+  assertBuildTarget(root, delta.activeStorageRoot);
+  if (
+    storageRoot === delta.activeStorageRoot ||
+    !delta.relPaths.length ||
+    delta.relPaths.length > DELTA_MAX_PATHS ||
+    new Set(delta.relPaths).size !== delta.relPaths.length ||
+    !Number.isSafeInteger(delta.retainedFailedFileCount) ||
+    delta.retainedFailedFileCount < 0 ||
+    coverage.failedFileCount < delta.retainedFailedFileCount ||
+    coverage.failedFileCount > coverage.supportedFileCount
+  ) {
+    throw new Error('Invalid AST delta');
+  }
+  return withSnapshotWrite(delta.activeStorageRoot, async () => {
+    if (shouldCancel?.()) return false;
+    try {
+      await mongoose.connection.transaction(async (session) => {
+        if (shouldCancel?.()) throw new AstDeltaCancelled();
+        const result = await AstCoverageModel.updateOne(
+          {
+            root,
+            buildingStorageRoot: storageRoot,
+            activeStorageRoot: delta.activeStorageRoot,
+            privateBuildOnly: false,
+            rebuildRequired: true,
+            lastIndexedAt: delta.expectedLastIndexedAt,
+            failedFileCount: delta.expectedFailedFileCount,
+            supportedFileCount: delta.expectedSupportedFileCount,
+          },
+          {
+            $set: {
+              privateBuildOnly: false,
+              rebuildRequired: false,
+              supportedFileCount: coverage.supportedFileCount,
+              skippedFileCount: coverage.skippedFileCount,
+              failedFileCount: coverage.failedFileCount,
+              lastIndexedAt: coverage.lastIndexedAt,
+            },
+            $unset: { buildingStorageRoot: 1, buildingRunId: 1 },
+            $addToSet: { retiredStorageRoots: storageRoot },
+          },
+          { session },
+        ).exec();
+        if (!result.acknowledged || result.matchedCount !== 1)
+          throw new Error('AST delta lost publication ownership');
+        const moveRows = async <T>(model: Model<T>) => {
+          const filter = {
+            root: storageRoot,
+            relPath: { $in: delta.relPaths },
+          };
+          const stagedCount = await model
+            .countDocuments(filter)
+            .session(session)
+            .limit(DELTA_MAX_ROWS + 1)
+            .exec();
+          const unexpected = await model
+            .exists({ root: storageRoot, relPath: { $nin: delta.relPaths } })
+            .session(session)
+            .exec();
+          const oldCount = await model
+            .countDocuments({
+              root: delta.activeStorageRoot,
+              relPath: { $in: delta.relPaths },
+            })
+            .session(session)
+            .limit(DELTA_MAX_ROWS + 1)
+            .exec();
+          if (
+            stagedCount > DELTA_MAX_ROWS ||
+            oldCount > DELTA_MAX_ROWS ||
+            unexpected
+          )
+            throw new Error('AST delta exceeds safe transaction scope');
+          const deleted = await model
+            .deleteMany(
+              {
+                root: delta.activeStorageRoot,
+                relPath: { $in: delta.relPaths },
+              },
+              { session },
+            )
+            .exec();
+          if (!deleted.acknowledged || deleted.deletedCount !== oldCount)
+            throw new Error('AST delta deletion was incomplete');
+          const moved = await model
+            .updateMany(
+              filter,
+              { $set: { root: delta.activeStorageRoot } },
+              { session, timestamps: false },
+            )
+            .exec();
+          if (
+            !moved.acknowledged ||
+            moved.matchedCount !== stagedCount ||
+            moved.modifiedCount !== stagedCount
+          )
+            throw new Error('AST delta move was incomplete');
+        };
+        await moveRows(AstSymbolModel);
+        await moveRows(AstEdgeModel);
+        await moveRows(AstReferenceModel);
+        await moveRows(AstModuleImportModel);
+        if (shouldCancel?.()) throw new AstDeltaCancelled();
+      });
+    } catch (error) {
+      if (error instanceof AstDeltaCancelled) return false;
+      // The retired staging key is a unique transaction commit marker.
+      const confirmed = await readCoverage(root).catch(() => null);
+      if (
+        confirmed?.activeStorageRoot !== delta.activeStorageRoot ||
+        confirmed.buildingStorageRoot === storageRoot ||
+        !confirmed.retiredStorageRoots?.includes(storageRoot)
+      )
+        throw error;
+    }
+    releaseBuild(root, storageRoot);
+    void queueCleanup(root);
+    return true;
+  });
+}
+
 export async function publishAstBuild(
   root: string,
   storageRoot: string,
   coverage: AstCoverageRecord,
   shouldCancel?: () => boolean,
+  delta?: AstDelta,
 ): Promise<boolean> {
   requireConnection();
   assertBuildTarget(root, storageRoot);
   if (coverage.root !== root || activeBuilds.get(root) !== storageRoot) {
     throw new Error('AST build no longer owns the publication target');
   }
+
+  if (delta)
+    return publishAstDelta(root, storageRoot, coverage, delta, shouldCancel);
 
   const current = await readCoverage(root);
   if (!current || current.buildingStorageRoot !== storageRoot) {

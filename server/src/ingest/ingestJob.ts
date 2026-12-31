@@ -12,7 +12,9 @@ import { baseLogger } from '../logger.js';
 import {
   abandonAstBuild,
   beginAstBuild,
+  DELTA_MAX_ROWS,
   needsAstRebuild,
+  prepareAstDelta,
   publishAstBuild,
 } from '../mongo/astBuild.js';
 import {
@@ -1679,12 +1681,38 @@ async function processRun(runId: string, input: IngestJobInput) {
     const shouldRebuildAstForDelta = deltaAstMode?.mode === 'ast_full_rebuild';
     const shouldEarlyReturnDeltaNoOp =
       operation === 'reembed' && deltaMode === 'delta' && deltaWorkCount === 0;
+    const hasAstSupport = (file: { relPath: string; ext?: string }) =>
+      isAstSupported(file.ext ?? path.extname(file.relPath).slice(1));
+    let astDelta =
+      shouldRebuildAstForDelta &&
+      deltaPlan &&
+      previousIndex &&
+      !astRebuildPending &&
+      !dryRun &&
+      !cancelledRuns.has(runId) &&
+      mongoose.connection.readyState === 1
+        ? await prepareAstDelta(
+            root,
+            previousIndex.filter(hasAstSupport).map((file) => file.relPath),
+            [
+              ...new Set(
+                [...deltaPlan.added, ...deltaPlan.changed, ...deltaPlan.deleted]
+                  .filter(hasAstSupport)
+                  .map((file) => file.relPath),
+              ),
+            ],
+          )
+        : null;
 
     if (deltaAstMode) {
       logLifecycle('info', 'DEV-0000054:delta_ast_mode_selected', {
         runId,
         root,
-        mode: astRebuildPending ? 'ast_full_rebuild' : deltaAstMode.mode,
+        mode: astRebuildPending
+          ? 'ast_full_rebuild'
+          : astDelta
+            ? 'ast_incremental'
+            : deltaAstMode.mode,
         astRebuildPending,
         astRelevantDeltaCount: deltaAstMode.astRelevantDeltaCount,
         deltaAdded: deltaPlan?.added.length ?? 0,
@@ -1707,7 +1735,7 @@ async function processRun(runId: string, input: IngestJobInput) {
     const astCounts: IngestAstCounts = {
       supportedFileCount: 0,
       skippedFileCount: 0,
-      failedFileCount: 0,
+      failedFileCount: astDelta?.retainedFailedFileCount ?? 0,
     };
     const astLastIndexedAt = new Date().toISOString();
     const attachAstMetadata = (metadata: Metadata) => {
@@ -1908,6 +1936,7 @@ async function processRun(runId: string, input: IngestJobInput) {
         pendingAstBuild.storageRoot,
         { root, ...astCounts, lastIndexedAt: new Date() },
         shouldFencePersistence,
+        astDelta ?? undefined,
       ).catch(() => {
         throw new Error('Could not publish the staged AST index');
       });
@@ -2156,7 +2185,23 @@ async function processRun(runId: string, input: IngestJobInput) {
         if (shouldFencePersistence()) return false;
         let stagingComplete = false;
         try {
-          stagingComplete = await stageAstIndex();
+          let result = await stageAstIndex();
+          if (result === 'delta_overflow' && !shouldFencePersistence()) {
+            await abandonPendingAstBuild();
+            if (shouldFencePersistence()) return false;
+            astDelta = null;
+            astCounts.failedFileCount = 0;
+            astFailedExamples.length = 0;
+            astGrammarFailureLogged = false;
+            logLifecycle('info', 'DEV-0000054:delta_ast_mode_selected', {
+              runId,
+              root,
+              mode: 'ast_full_rebuild',
+              reason: 'delta_stage_record_limit_exceeded',
+            });
+            result = await stageAstIndex();
+          }
+          stagingComplete = result === true;
           return stagingComplete;
         } finally {
           if (!stagingComplete || shouldFencePersistence()) {
@@ -2565,6 +2610,8 @@ async function processRun(runId: string, input: IngestJobInput) {
       let batchPreparationMs = 0;
       let batchWriteMs = 0;
       let filePreparationMs = 0;
+      let failedFiles = 0;
+      const astWorkFiles = (astDelta ? workFiles : files).filter(hasAstSupport);
       const writtenRecords = {
         symbols: 0,
         edges: 0,
@@ -2576,14 +2623,14 @@ async function processRun(runId: string, input: IngestJobInput) {
         const now = Date.now();
         if (!force && now - lastProgressAt < 2000) return;
         lastProgressAt = now;
-        const totalFiles = astCounts.supportedFileCount;
+        const totalFiles = astWorkFiles.length;
         const { heapUsed, rss } = process.memoryUsage();
         logLifecycle('info', 'AST rebuild progress', {
           runId,
           root,
           parsedFiles,
           totalFiles,
-          failedFiles: astCounts.failedFileCount,
+          failedFiles,
           elapsedMs: now - stageStartedAt,
           filePreparationMs,
           batchPreparationMs,
@@ -2604,7 +2651,11 @@ async function processRun(runId: string, input: IngestJobInput) {
           fileIndex: parsedFiles,
           fileTotal: totalFiles,
           percent:
-            totalFiles > 0 ? Math.round((parsedFiles / totalFiles) * 100) : 0,
+            totalFiles > 0
+              ? Math.round((parsedFiles / totalFiles) * 100)
+              : stagingComplete
+                ? 100
+                : 0,
         });
       };
 
@@ -2634,13 +2685,8 @@ async function processRun(runId: string, input: IngestJobInput) {
         });
       }
 
-      for (const file of files) {
+      for (const file of astWorkFiles) {
         if (shouldFencePersistence()) return false;
-
-        const astExt = file.ext ?? path.extname(file.relPath).slice(1);
-        if (!isAstSupported(astExt)) {
-          continue;
-        }
 
         const fileStartedAt = Date.now();
         currentFile = file.relPath;
@@ -2664,8 +2710,17 @@ async function processRun(runId: string, input: IngestJobInput) {
         parsedFiles += 1;
         if (astResult.status === 'ok') {
           if (writer && !(await writer.add(astResult))) return false;
+          if (
+            astDelta &&
+            Object.values(writtenRecords).some(
+              (count) => count > DELTA_MAX_ROWS,
+            )
+          ) {
+            return 'delta_overflow' as const;
+          }
         } else {
           astCounts.failedFileCount += 1;
+          failedFiles += 1;
           if (astFailedExamples.length < 5) {
             astFailedExamples.push({
               relPath: file.relPath,
@@ -2687,10 +2742,16 @@ async function processRun(runId: string, input: IngestJobInput) {
       }
 
       if (writer && !(await writer.flush())) return false;
-      if (astCounts.failedFileCount > 0) {
+      if (
+        astDelta &&
+        Object.values(writtenRecords).some((count) => count > DELTA_MAX_ROWS)
+      ) {
+        return 'delta_overflow' as const;
+      }
+      if (failedFiles > 0) {
         logWarning('AST indexing failed for file(s)', {
           root,
-          failedFileCount: astCounts.failedFileCount,
+          failedFileCount: failedFiles,
           exampleFailures: astFailedExamples,
         });
       }

@@ -14,6 +14,7 @@ import {
   beginAstBuild,
   DELTA_MAX_ROWS,
   needsAstRebuild,
+  notifySnapshotDrain,
   prepareAstDelta,
   publishAstBuild,
 } from '../mongo/astBuild.js';
@@ -3954,6 +3955,7 @@ export function cancelRun(runId: string) {
 
 async function performRunCancellation(runId: string) {
   cancelledRuns.add(runId);
+  notifySnapshotDrain();
   activeDispatchers.get(runId)?.cancel();
   const finalizationBarrier = finalizationBarriers.get(runId);
   if (finalizationBarrier) {

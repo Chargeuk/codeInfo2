@@ -38,14 +38,15 @@ export type AstDelta = {
   readonly expectedSupportedFileCount: number;
 };
 
-function notifySnapshotDrain() {
+export function notifySnapshotDrain() {
   for (const notify of snapshotDrainWaiters) notify();
 }
 
-async function withSnapshotWrite<T>(
+async function withSnapshotWrite(
   storageRoot: string,
-  write: () => Promise<T>,
-): Promise<T> {
+  shouldCancel: (() => boolean) | undefined,
+  write: () => Promise<boolean>,
+): Promise<boolean> {
   while (snapshotGates.has(storageRoot)) await snapshotGates.get(storageRoot);
   let openGate!: () => void;
   const gate = new Promise<void>((resolve) => {
@@ -53,7 +54,10 @@ async function withSnapshotWrite<T>(
   });
   snapshotGates.set(storageRoot, gate);
   try {
-    while (readersSelecting > 0 || readersByStorageRoot.has(storageRoot)) {
+    while (true) {
+      if (shouldCancel?.()) return false;
+      if (readersSelecting === 0 && !readersByStorageRoot.has(storageRoot))
+        break;
       await new Promise<void>((resolve) => {
         const notify = () => {
           snapshotDrainWaiters.delete(notify);
@@ -352,8 +356,7 @@ async function publishAstDelta(
   ) {
     throw new Error('Invalid AST delta');
   }
-  return withSnapshotWrite(delta.activeStorageRoot, async () => {
-    if (shouldCancel?.()) return false;
+  return withSnapshotWrite(delta.activeStorageRoot, shouldCancel, async () => {
     try {
       await mongoose.connection.transaction(async (session) => {
         if (shouldCancel?.()) throw new AstDeltaCancelled();

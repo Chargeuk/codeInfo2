@@ -6,6 +6,7 @@ import { GenericContainer, Wait } from 'testcontainers';
 import {
   abandonAstBuild,
   beginAstBuild,
+  notifySnapshotDrain,
   prepareAstDelta,
   publishAstBuild,
   readAstSnapshot,
@@ -242,6 +243,57 @@ test(
             throw new Error('Reader finished before being pinned');
           }),
         ]);
+        const writerWaiting = gate();
+        let cancelled = false;
+        let cancellationComplete = false;
+        let subsequentQuery: ReturnType<typeof query> | undefined;
+        let timeout: ReturnType<typeof setTimeout> | undefined;
+        const deadline = new Promise<never>((_, reject) => {
+          timeout = setTimeout(
+            () => reject(new Error('Timed out waiting for cancellation wake')),
+            resolveConfiguredTestTimeoutMs(30_000),
+          );
+        });
+        const cancelPublication = publishAstBuild(
+          root,
+          stage,
+          coverage(root, 30, 1),
+          () => {
+            writerWaiting.release();
+            return cancelled;
+          },
+          delta,
+        );
+        try {
+          // The callback runs synchronously before the drain waiter is
+          // registered; this continuation runs after registration.
+          await Promise.race([
+            writerWaiting.promise,
+            cancelPublication.then(() => {
+              throw new Error('Publication finished before waiting');
+            }),
+            deadline,
+          ]);
+          cancelled = true;
+          notifySnapshotDrain();
+          assert.equal(
+            await Promise.race([cancelPublication, deadline]),
+            false,
+          );
+          subsequentQuery = query(root);
+          assert.deepEqual(
+            await Promise.race([subsequentQuery, deadline]),
+            before,
+          );
+          cancellationComplete = true;
+        } finally {
+          if (timeout) clearTimeout(timeout);
+          if (!cancellationComplete) finishRead.release();
+          await Promise.allSettled([
+            cancelPublication,
+            ...(subsequentQuery ? [subsequentQuery] : []),
+          ]);
+        }
         const publication = publishAstBuild(
           root,
           stage,

@@ -4731,7 +4731,7 @@ sequenceDiagram
 - Locals queries for Python/C#/Rust/C++ are CodeInfo2-owned under `server/src/ast/queries/<language>/locals.scm`; loading them emits `DEV-0000033:T3:ast-locals-query-loaded` with `{ language, localsPath }`.
 - Ingest runs emit `DEV-0000033:T4:ast-ingest-config` before parsing with `{ root, supportedExtensions }`, and unsupported extensions are logged with `reason: "unsupported_language"`.
 - When `createSymbolIdFactory` encounters a duplicate hash, it logs `DEV-0000032:T13:ast-symbolid-collision` with the base string and suffix count.
-- Ingest AST indexing uses `discoverFiles` output (include/exclude + hashing) and, on delta re-embed, parses all supported files while deleting AST records for changed/deleted paths so AST coverage stays complete.
+- Ingest AST indexing uses `discoverFiles` output (include/exclude + hashing). Delta re-embed can stage and transactionally publish AST records for eligible touched paths. Large or incompatible deltas and pending rebuilds parse all supported files through the full rebuild path. Full and incremental publication maintain AST coverage counts and remove obsolete records for touched paths.
 - Unsupported extensions increment `ast.skippedFileCount` and emit a warning with example paths and skipped extensions; supported parse failures increment `ast.failedFileCount` without aborting the run.
 - Dry-run ingests still parse and count AST coverage but skip Mongo writes; if Mongo is disconnected, AST writes are skipped with a warning.
 - `DEV-0000032:T5:ast-index-complete` is logged after AST coverage is persisted.

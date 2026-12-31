@@ -130,16 +130,23 @@ Feature: Ingest delta re-embed
     And ingest delta AST coverage timestamp for the delta repo should remain unchanged
 
   @mongo
-  Scenario: AST-relevant delta re-embed chooses full rebuild mode
+  Scenario: Small AST deletion re-embed selects the mode supported by Mongo topology
     Given ingest delta temp repo with file "src/app.ts" containing "export const app=1;"
     And ingest delta temp repo with file "src/other.ts" containing "export const other=1;"
     When I POST ingest start for the delta repo with model "embed-1"
     Then ingest delta status for the last run becomes "completed"
     When I remember ingest delta AST coverage timestamp for the delta repo
+    Then ingest delta AST symbols for "src/other.ts" should be present
     When I delete ingest delta temp file "src/other.ts"
     And I POST ingest reembed for the delta repo
     Then ingest delta status for the last run becomes "completed"
-    And ingest delta runtime marker "DEV-0000054:delta_ast_mode_selected" should include mode "ast_full_rebuild"
+    And ingest delta AST mode should match the Mongo topology
+    And ingest delta AST symbols for "src/app.ts" should be present
+    And ingest delta AST symbols for "src/other.ts" should be absent
+    And ingest delta vectors for "src/other.ts" should be absent
+    And ingest delta ingest_files row for "src/other.ts" should be absent
+    And ingest delta vectors for "src/app.ts" should contain its original hash
+    And ingest delta ingest_files row for "src/app.ts" should equal its original hash
     And ingest delta AST coverage timestamp for the delta repo should change
 
   @mongo

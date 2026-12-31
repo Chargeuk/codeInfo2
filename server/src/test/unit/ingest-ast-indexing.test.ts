@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -38,6 +39,7 @@ import { AstModuleImportModel } from '../../mongo/astModuleImport.js';
 import { AstReferenceModel } from '../../mongo/astReference.js';
 import { AstSymbolModel } from '../../mongo/astSymbol.js';
 import { IngestFileModel } from '../../mongo/ingestFile.js';
+import { listIngestFilesByRoot } from '../../mongo/repo.js';
 import { resolveConfiguredTestTimeoutMs } from '../support/testTimeouts.js';
 const ORIGINAL_ENV = process.env.NODE_ENV;
 const ORIGINAL_READY_STATE = mongoose.connection.readyState;
@@ -872,6 +874,408 @@ test('mongo disconnect skips AST writes with warning', async () => {
     await cleanup();
   }
 });
+
+// Exercise orchestration with an in-memory transaction; Mongo transaction semantics
+// are covered separately by the integration tests.
+function setupIncrementalAstMocks(root: string, previousPaths: string[]) {
+  const activeRoot = `ast-build:${createHash('sha256').update(root).digest('hex')}:00000000-0000-4000-8000-000000000001`;
+  const dbDescriptor = Object.getOwnPropertyDescriptor(
+    mongoose.connection,
+    'db',
+  );
+  Object.defineProperty(mongoose.connection, 'db', {
+    configurable: true,
+    value: {
+      admin: () => ({
+        command: async () => ({
+          setName: 'test',
+          logicalSessionTimeoutMinutes: 30,
+          maxWireVersion: 7,
+        }),
+      }),
+    },
+  });
+  mock.method(mongoose.connection, 'transaction', (async (
+    fn: (session: object) => Promise<unknown>,
+  ) => fn({})) as never);
+  mongoMocks.coverageRows.set(root, {
+    activeStorageRoot: activeRoot,
+    privateBuildOnly: false,
+    rebuildRequired: false,
+    lastIndexedAt: new Date(),
+    supportedFileCount: previousPaths.length,
+    skippedFileCount: 0,
+    failedFileCount: 0,
+  });
+  const kinds = [
+    [AstSymbolModel, mongoMocks.astSymbols],
+    [AstEdgeModel, mongoMocks.astEdges],
+    [AstReferenceModel, mongoMocks.astReferences],
+    [AstModuleImportModel, mongoMocks.astModuleImports],
+  ] as const;
+  mongoMocks.astSymbols.rowsByRoot.set(
+    activeRoot,
+    new Map(
+      previousPaths.map((relPath) => [
+        `module:${relPath}`,
+        { relPath, kind: 'Module', name: relPath },
+      ]),
+    ),
+  );
+  for (const [model, store] of kinds) {
+    const originalFind = model.find.bind(model) as unknown as (filter: {
+      root: string;
+    }) => unknown;
+    const originalDelete = model.deleteMany.bind(model);
+    type Filter = {
+      root: string;
+      relPath?: { $in?: string[]; $nin?: string[] };
+      kind?: string;
+    };
+    const matching = (filter: Filter) =>
+      [...(store.rowsByRoot.get(filter.root)?.entries() ?? [])].filter(
+        ([, row]) =>
+          (!filter.relPath?.$in ||
+            filter.relPath.$in.includes(String(row.relPath))) &&
+          (!filter.relPath?.$nin ||
+            !filter.relPath.$nin.includes(String(row.relPath))) &&
+          (!filter.kind ||
+            (row.kind === filter.kind && row.name === row.relPath)),
+      );
+    mock.method(model, 'find', ((filter: Filter) =>
+      filter.kind
+        ? {
+            select: () => ({
+              limit: () => ({
+                lean: () => ({
+                  exec: async () => matching(filter).map(([, row]) => row),
+                }),
+              }),
+            }),
+          }
+        : originalFind(filter)) as never);
+    mock.method(model, 'countDocuments', ((filter: Filter) => {
+      const query = {
+        session: () => query,
+        limit: () => query,
+        exec: async () => matching(filter).length,
+      };
+      return query;
+    }) as never);
+    mock.method(model, 'exists', ((filter: Filter) => ({
+      session: () => ({
+        exec: async () => (matching(filter).length ? { _id: 'found' } : null),
+      }),
+    })) as never);
+    mock.method(model, 'deleteMany', ((filter: Filter) => {
+      if (!filter.relPath) return originalDelete(filter as never);
+      return {
+        exec: async () => {
+          const rows = matching(filter);
+          for (const [id] of rows)
+            store.rowsByRoot.get(filter.root)?.delete(id);
+          return { acknowledged: true, deletedCount: rows.length };
+        },
+      };
+    }) as never);
+    mock.method(model, 'updateMany', ((
+      filter: Filter,
+      update: { $set: { root: string } },
+    ) => ({
+      exec: async () => {
+        const rows = matching(filter);
+        const destination = store.rowsByRoot.get(update.$set.root) ?? new Map();
+        for (const [id, row] of rows) {
+          store.rowsByRoot.get(filter.root)?.delete(id);
+          destination.set(id, { ...row, root: update.$set.root });
+        }
+        store.rowsByRoot.set(update.$set.root, destination);
+        return {
+          acknowledged: true,
+          matchedCount: rows.length,
+          modifiedCount: rows.length,
+        };
+      },
+    })) as never);
+  }
+  return {
+    activeRoot,
+    restore: async () => {
+      await waitForAstBuildCleanupForTest();
+      if (dbDescriptor)
+        Object.defineProperty(mongoose.connection, 'db', dbDescriptor);
+      else Reflect.deleteProperty(mongoose.connection, 'db');
+    },
+  };
+}
+
+test('eligible AST delta stages only changed files and removes stale paths', async () => {
+  const { root, cleanup } = await createTempRepo({
+    'src/keep.ts': 'export const keep = 1;\n',
+    'src/changed.ts': 'export const changed = 2;\n',
+    'src/added.ts': 'export const added = 1;\n',
+    'docs/readme.md': '# docs\n',
+  });
+  const delta = setupIncrementalAstMocks(root, [
+    'src/keep.ts',
+    'src/changed.ts',
+    'src/deleted.ts',
+  ]);
+  const parse = mockParseAstSource((input) => generateAstRecords(input, 1));
+  try {
+    mongoMocks.setIngestFileRows([
+      {
+        relPath: 'src/keep.ts',
+        fileHash: await hashFile(path.join(root, 'src/keep.ts')),
+      },
+      { relPath: 'src/changed.ts', fileHash: 'old' },
+      { relPath: 'src/deleted.ts', fileHash: 'old' },
+      {
+        relPath: 'docs/readme.md',
+        fileHash: await hashFile(path.join(root, 'docs/readme.md')),
+      },
+    ]);
+    const runId = await startIngest(
+      { path: root, name: 'repo', model: 'embed-model', operation: 'reembed' },
+      buildDeps(),
+    );
+    const status = await waitForTerminal(runId);
+    assert.equal(status.state, 'completed', status.lastError ?? undefined);
+    assert.deepEqual(
+      new Set(parse.mock.calls.map((call) => call.arguments[0].relPath)),
+      new Set(['src/changed.ts', 'src/added.ts']),
+    );
+    assert.ok(
+      query({ text: 'DEV-0000054:delta_ast_mode_selected' }).some(
+        (entry) =>
+          entry.context?.root === root &&
+          entry.context?.mode === 'ast_incremental',
+      ),
+    );
+    const paths = [
+      ...(mongoMocks.astSymbols.rowsByRoot.get(delta.activeRoot)?.values() ??
+        []),
+    ].map((row) => row.relPath);
+    assert.deepEqual(
+      new Set(paths),
+      new Set(['src/keep.ts', 'src/changed.ts', 'src/added.ts']),
+    );
+    assert.equal(
+      paths.filter((relPath) => relPath === 'src/changed.ts').length,
+      1,
+    );
+    assert.equal(mongoMocks.coverageRows.get(root)?.supportedFileCount, 3);
+    assert.equal(mongoMocks.coverageRows.get(root)?.skippedFileCount, 1);
+    assert.equal(
+      mongoMocks.coverageRows.get(root)?.activeStorageRoot,
+      delta.activeRoot,
+    );
+    const progress = query({ text: 'AST rebuild progress' }).find(
+      (entry) => entry.context?.root === root && entry.context?.stagingComplete,
+    );
+    assert.equal(progress?.context?.parsedFiles, 2);
+    assert.equal(progress?.context?.totalFiles, 2);
+  } finally {
+    await delta.restore();
+    await cleanup();
+  }
+});
+
+test('eligible delete-only AST delta removes stale records without parsing retained files', async () => {
+  const { root, cleanup } = await createTempRepo({
+    'src/keep.ts': 'export const keep = 1;\n',
+  });
+  const delta = setupIncrementalAstMocks(root, [
+    'src/keep.ts',
+    'src/deleted.ts',
+  ]);
+  const parse = mockParseAstSource();
+  try {
+    mongoMocks.setIngestFileRows([
+      {
+        relPath: 'src/keep.ts',
+        fileHash: await hashFile(path.join(root, 'src/keep.ts')),
+      },
+      { relPath: 'src/deleted.ts', fileHash: 'old' },
+    ]);
+    const runId = await startIngest(
+      { path: root, name: 'repo', model: 'embed-model', operation: 'reembed' },
+      buildDeps(),
+    );
+    const status = await waitForTerminal(runId);
+    assert.equal(status.state, 'completed', status.lastError ?? undefined);
+    assert.equal(parse.mock.calls.length, 0);
+    assert.ok(
+      query({ text: 'DEV-0000054:delta_ast_mode_selected' }).some(
+        (entry) =>
+          entry.context?.root === root &&
+          entry.context?.mode === 'ast_incremental',
+      ),
+    );
+    assert.deepEqual(
+      [
+        ...(mongoMocks.astSymbols.rowsByRoot.get(delta.activeRoot)?.values() ??
+          []),
+      ].map((row) => row.relPath),
+      ['src/keep.ts'],
+    );
+    assert.equal(mongoMocks.coverageRows.get(root)?.supportedFileCount, 1);
+    const progress = query({ text: 'AST rebuild progress' }).find(
+      (entry) => entry.context?.root === root && entry.context?.stagingComplete,
+    );
+    assert.equal(progress?.context?.parsedFiles, 0);
+    assert.equal(progress?.context?.totalFiles, 0);
+  } finally {
+    await delta.restore();
+    await cleanup();
+  }
+});
+
+test('incremental staging over the record limit falls back to a full AST rebuild', async () => {
+  const { root, cleanup } = await createTempRepo({
+    'src/changed.ts': 'export const changed = 2;\n',
+    'src/keep.ts': 'export const keep = 1;\n',
+  });
+  const delta = setupIncrementalAstMocks(root, [
+    'src/changed.ts',
+    'src/keep.ts',
+  ]);
+  let overflow = true;
+  const parse = mockParseAstSource((input) => {
+    if (overflow) {
+      overflow = false;
+      const result = generateAstRecords(input, 20001);
+      return { ...baseAstResult, symbols: result.symbols };
+    }
+    return generateAstRecords(input, 1);
+  });
+  try {
+    mongoMocks.setIngestFileRows([
+      { relPath: 'src/changed.ts', fileHash: 'old' },
+      {
+        relPath: 'src/keep.ts',
+        fileHash: await hashFile(path.join(root, 'src/keep.ts')),
+      },
+    ]);
+    const runId = await startIngest(
+      { path: root, name: 'repo', model: 'embed-model', operation: 'reembed' },
+      buildDeps(),
+    );
+    const status = await waitForTerminal(runId);
+    assert.equal(status.state, 'completed', status.lastError ?? undefined);
+    assert.deepEqual(
+      parse.mock.calls.map((call) => call.arguments[0].relPath).sort(),
+      ['src/changed.ts', 'src/changed.ts', 'src/keep.ts'],
+    );
+    const modes = query({ text: 'DEV-0000054:delta_ast_mode_selected' }).filter(
+      (entry) => entry.context?.root === root,
+    );
+    assert.ok(modes.some((entry) => entry.context?.mode === 'ast_incremental'));
+    assert.ok(
+      modes.some(
+        (entry) =>
+          entry.context?.mode === 'ast_full_rebuild' &&
+          entry.context?.reason === 'delta_stage_record_limit_exceeded',
+      ),
+    );
+    assert.notEqual(
+      mongoMocks.coverageRows.get(root)?.activeStorageRoot,
+      delta.activeRoot,
+    );
+    assert.equal(mongoMocks.coverageRows.get(root)?.supportedFileCount, 2);
+  } finally {
+    await delta.restore();
+    await cleanup();
+  }
+});
+
+test('excluded JSON is removed from the index and later edits skip ingestion', async () => {
+  const jsonPath = 'apps/web/src/i18n/translations/de.json';
+  const keepPath = 'src/keep.ts';
+  const { root, cleanup } = await createTempRepo({
+    [keepPath]: 'export const keep = 1;\n',
+    [jsonPath]: '{"hello":"Hallo"}\n',
+  });
+  const originalInclude = process.env.CODEINFO_INGEST_INCLUDE;
+  const originalExclude = process.env.CODEINFO_INGEST_EXCLUDE;
+  setScopedTestEnvValue('CODEINFO_INGEST_INCLUDE', 'ts,json');
+  setScopedTestEnvValue('CODEINFO_INGEST_EXCLUDE', 'translations');
+  const parse = mockParseAstSource();
+  const vectorDeletes: unknown[] = [];
+  mock.method(chromaMocks.vectors, 'delete', (async (params: unknown) => {
+    vectorDeletes.push(params);
+  }) as never);
+  const deps = buildDeps();
+  try {
+    const keepHash = await hashFile(path.join(root, keepPath));
+    mongoMocks.setIngestFileRows([
+      { relPath: keepPath, fileHash: keepHash },
+      {
+        relPath: jsonPath,
+        fileHash: await hashFile(path.join(root, jsonPath)),
+      },
+    ]);
+    const input = {
+      path: root,
+      name: 'repo',
+      model: 'embed-model',
+      operation: 'reembed' as const,
+    };
+    const firstStatus = await waitForTerminal(await startIngest(input, deps));
+    assert.equal(
+      firstStatus.state,
+      'completed',
+      firstStatus.lastError ?? undefined,
+    );
+    assert.deepEqual(vectorDeletes, [
+      { where: { $and: [{ root }, { relPath: jsonPath }] } },
+    ]);
+    assert.deepEqual(await listIngestFilesByRoot(root), [
+      { relPath: keepPath, fileHash: keepHash },
+    ]);
+    assert.equal(
+      await fs.readFile(path.join(root, jsonPath), 'utf8'),
+      '{"hello":"Hallo"}\n',
+    );
+    assert.equal(parse.mock.calls.length, 0);
+    assert.equal(mongoMocks.astSymbolsBulkWrite.mock.calls.length, 0);
+    assert.equal(mongoMocks.astCoveragePublication.mock.calls.length, 0);
+    assert.ok(
+      query({ text: 'DEV-0000054:delta_ast_mode_selected' }).some(
+        (entry) =>
+          entry.context?.root === root &&
+          entry.context?.mode === 'ast_skip_non_ast_delta',
+      ),
+    );
+
+    await fs.writeFile(path.join(root, jsonPath), '{"hello":"Guten Tag"}\n');
+    const secondStatus = await waitForTerminal(await startIngest(input, deps));
+    assert.equal(
+      secondStatus.state,
+      'completed',
+      secondStatus.lastError ?? undefined,
+    );
+    assert.match(String(secondStatus.message ?? ''), /no changes/i);
+    assert.equal(deps.getEmbedCalls(), 0);
+    assert.equal(parse.mock.calls.length, 0);
+    assert.equal(mongoMocks.astSymbolsBulkWrite.mock.calls.length, 0);
+    assert.equal(mongoMocks.astCoveragePublication.mock.calls.length, 0);
+    assert.equal(vectorDeletes.length, 1);
+    assert.equal(await hashFile(path.join(root, keepPath)), keepHash);
+    assert.deepEqual(await listIngestFilesByRoot(root), [
+      { relPath: keepPath, fileHash: keepHash },
+    ]);
+  } finally {
+    if (originalInclude === undefined)
+      clearScopedTestEnvValue('CODEINFO_INGEST_INCLUDE');
+    else setScopedTestEnvValue('CODEINFO_INGEST_INCLUDE', originalInclude);
+    if (originalExclude === undefined)
+      clearScopedTestEnvValue('CODEINFO_INGEST_EXCLUDE');
+    else setScopedTestEnvValue('CODEINFO_INGEST_EXCLUDE', originalExclude);
+    await cleanup();
+  }
+});
+
 test('delta reembed with AST-supported changes clears and rebuilds the full AST', async () => {
   const repoMocks = mongoMocks;
   const parseMock = mockParseAstSource(async (input: ParseAstSourceInput) => ({

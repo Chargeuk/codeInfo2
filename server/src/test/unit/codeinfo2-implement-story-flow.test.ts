@@ -202,7 +202,10 @@ test('publication precedes the format decision, recovery break, and final report
   ]) {
     assert.match(prompt, requirement);
   }
-  assert.doesNotMatch(prompt, /wait for active work using its stacks to finish/u);
+  assert.doesNotMatch(
+    prompt,
+    /wait for active work using its stacks to finish/u,
+  );
   assert.match(textOf(report), /cleanup outcome/u);
   assert.match(textOf(report), /missing or unavailable, say so/u);
 });
@@ -225,11 +228,15 @@ test('retrospective publishes before each existing reingest boundary', () => {
     assert.notEqual(index, -1, markdownFile);
     return index;
   };
-  const archive = indexOfPrompt('retrospective_story/00-archive-existing-story.md');
+  const archive = indexOfPrompt(
+    'retrospective_story/00-archive-existing-story.md',
+  );
   const layout = indexOfPrompt('retrospective_story/01-create-layout.md');
   const identity = indexOfPrompt('retrospective_story/01-publish-branch.md');
   const guidance = indexOfPrompt('retrospective_story/06-manual-guidance.md');
-  const inventory = indexOfPrompt('retrospective_story/tasking/01-inventory.md');
+  const inventory = indexOfPrompt(
+    'retrospective_story/tasking/01-inventory.md',
+  );
   const audit = indexOfPrompt('retrospective_story/10-audit.md');
   assert.equal(archive, 0);
   assertPublication(steps, archive + 1, 'working');
@@ -319,7 +326,10 @@ test('completion and halt decisions preserve failure handling flags', () => {
   const initialDraft = flow.steps[6].then?.[1] as Step;
   assert.notEqual(normalization.continueOnFailure, true, normalization.label);
   assert.notEqual(initialDraft.continueOnFailure, true, initialDraft.label);
-  assert.match(textOf(normalization), /stop before research, proposal or implementation/u);
+  assert.match(
+    textOf(normalization),
+    /stop before research, proposal or implementation/u,
+  );
   for (const step of all.filter((item) => item.type === 'llm')) {
     if (step === normalization || step === initialDraft) continue;
     assert.equal(step.continueOnFailure, true, step.label);
@@ -360,7 +370,10 @@ test('saved-plan reviews delegate to the max research agent from the main agent'
     assert.equal(stage.identifier, 'codeinfo2_research_agent');
     assert.match(textOf(stage), /NEW CLEAN research_agent_max/u);
     assert.match(textOf(stage), /agentName research_agent_max/u);
-    assert.match(textOf(stage), /same research_agent_max for scoped follow-ups/u);
+    assert.match(
+      textOf(stage),
+      /same research_agent_max for scoped follow-ups/u,
+    );
   }
 });
 
@@ -443,8 +456,14 @@ test('human edit policy applies to readers and publication without authorship-on
   const publish = read('codeinfo2_implement_story/publish.md');
   assert.match(publish, /commit_attempt_push\.md/u);
   const publication = read('commit_attempt_push.md');
-  assert.match(publication, /Unknown file authorship is not a reason to block staging or committing/u);
-  assert.match(publication, /stage all tracked changes and all untracked files Git does not ignore/u);
+  assert.match(
+    publication,
+    /Unknown file authorship is not a reason to block staging or committing/u,
+  );
+  assert.match(
+    publication,
+    /stage all tracked changes and all untracked files Git does not ignore/u,
+  );
   assert.match(publication, /every distinct additional repository/u);
   assert.match(publication, /Do not add eligibility checks or gates/u);
 });
@@ -461,19 +480,124 @@ test('initial draft and independent review use distinct fresh research conversat
   assert.match(draft, /verified Step 7\.1 evidence/u);
   assert.match(draft, /FULL unsaved initial plan draft/u);
   assert.match(draft, /separate fresh research_agent_max conversation/u);
-  assert.match(draft, /same research_agent_max using that SAME drafter conversationId/u);
+  assert.match(
+    draft,
+    /same research_agent_max using that SAME drafter conversationId/u,
+  );
   assert.match(draft, /at most 5 exchanges TOTAL, including the initial call/u);
   assert.match(draft, /5 is a ceiling, not a minimum/u);
   assert.match(draft, /Stop early when useful/u);
-  assert.match(draft, /best available draft to Step 7\.3, noting remaining gaps at the cap/u);
+  assert.match(
+    draft,
+    /best available draft to Step 7\.3, noting remaining gaps at the cap/u,
+  );
   assert.match(draft, /If no draft is available, say so honestly/u);
-  assert.match(draft, /Never invent a draft or treat a partial draft as complete/u);
-  assert.match(draft, /No file, state or Jira writes, tasking, checks, proof, commit or push/u);
+  assert.match(
+    draft,
+    /Never invent a draft or treat a partial draft as complete/u,
+  );
+  assert.match(
+    draft,
+    /No file, state or Jira writes, tasking, checks, proof, commit or push/u,
+  );
   assert.doesNotMatch(draft, /stop the initial planning path/u);
   assert.match(textOf(stages[2]), /use only verified materials/u);
   assert.match(textOf(stages[2]), /do not invent a draft, scope or evidence/u);
-  assert.match(textOf(stages[2]), /same persistent research main conversation/u);
+  assert.match(
+    textOf(stages[2]),
+    /same persistent research main conversation/u,
+  );
   const review = textOf(stages[4]);
   assert.match(review, /NEW CLEAN research_agent_max/u);
   assert.match(review, /never the drafter’s conversationId/u);
+});
+
+test('recovery briefs a fresh drafter on the full remaining plan', () => {
+  const recovery = flow.steps[6].then?.[7].steps ?? [];
+  const briefing = textOf(recovery[7]);
+  for (const requirement of [
+    /concise evidence briefing/u,
+    /completed\/current work including uncommitted changes/u,
+    /restrictions, applicable proof, known problems, previous attempts and uncertainty/u,
+    /Do not prescribe solutions or duplicate the drafter’s full investigation/u,
+  ]) {
+    assert.match(briefing, requirement);
+  }
+  const draft = textOf(recovery[8]);
+  for (const requirement of [
+    /EACH recovery proposal delegate the FULL unsaved remaining plan/u,
+    /inventory/u,
+    /NEW read-only research_agent_max/u,
+    /no conversationId/u,
+    /independently check what is left and any missed acceptance criteria gaps/u,
+    /reconsider failed approaches and explain what differs/u,
+    /no scope expansion/u,
+    /SAME drafter conversationId/u,
+    /at most 5 exchanges TOTAL, including the initial call/u,
+    /Stop early when useful/u,
+  ]) {
+    assert.match(draft, requirement);
+  }
+});
+
+test('both assessments follow up with their drafter before full output and save', () => {
+  const prompt = fs.readFileSync(
+    path.join(
+      repoRoot,
+      'codeinfo_markdown/codeinfo2_implement_story/propose_plan.md',
+    ),
+    'utf8',
+  );
+  const question =
+    'Can the plan be made more KISS and minimal and simplified to help keep the whole system more robust, perhaps by looking for re-use or existing patterns or just general simplification? Remember that we still need to meet the ACs from a user point of view.';
+  assert.equal(prompt.split(question).length - 1, 1);
+  const kissSection = prompt
+    .split(/#{1,6} KISS follow-up/u)[1]
+    ?.split(/\n#{1,6} /u)[0];
+  assert.ok(kissSection?.includes(question));
+  assert.ok(!raw.includes(question));
+
+  const paths = [
+    {
+      assessment: flow.steps[6].then?.[2] as Step,
+      save: flow.steps[6].then?.[3] as Step,
+      review: flow.steps[6].then?.[4] as Step,
+    },
+    {
+      assessment: flow.steps[6].then?.[7].steps?.[9] as Step,
+      save: flow.steps[6].then?.[7].steps?.[10] as Step,
+      review: flow.steps[6].then?.[7].steps?.[11] as Step,
+    },
+  ];
+  for (const { assessment, save, review } of paths) {
+    const parts = (assessment.messages ?? []).flatMap(
+      (message) => message.content,
+    );
+    const actions = parts.filter((part) => part.startsWith('KISS follow-up:'));
+    assert.equal(actions.length, 1, assessment.label);
+    const index = parts.indexOf(actions[0]);
+    assert.ok(
+      index > parts.findIndex((part) => part.startsWith('Apply KISS:')),
+    );
+    assert.ok(
+      index < parts.findIndex((part) => part.startsWith('Output SEPARATELY:')),
+    );
+    for (const requirement of [
+      /SAME research_agent_max drafter.*SAME drafter conversationId/u,
+      /latest agreed full plan including assessment changes/u,
+      /KISS follow-up heading in .*propose_plan\.md/u,
+      /one read-only leaf call is outside the five drafting exchanges/u,
+      /Main adjudicates.*verified evidence; no change is valid/u,
+      /draft, drafter ID or result is unavailable/u,
+    ]) {
+      assert.match(actions[0], requirement, assessment.label);
+    }
+    assert.match(textOf(save), /FULL revised-or-retained/u);
+    assert.match(textOf(review), /NEW CLEAN research_agent_max/u);
+    assert.match(textOf(review), /NO conversationId/u);
+    assert.match(
+      textOf(review),
+      /never (?:the drafter’s|using its) conversationId/u,
+    );
+  }
 });

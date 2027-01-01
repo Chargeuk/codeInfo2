@@ -88,6 +88,10 @@ function rawStatus(port, request) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ port, host: '127.0.0.1' });
     let response = '';
+    socket.setTimeout(resolveConfiguredTestTimeoutMs(10000), () => {
+      socket.destroy();
+      reject(new Error('Timed out waiting for HTTP response'));
+    });
     socket.on('error', reject);
     socket.on('data', (chunk) => {
       response += chunk;
@@ -97,6 +101,9 @@ function rawStatus(port, request) {
       }
     });
     socket.on('end', () => reject(new Error('Incomplete HTTP response')));
+    socket.on('close', () =>
+      reject(new Error('Connection closed before HTTP response')),
+    );
     socket.once('connect', () => socket.write(request));
   });
 }
@@ -171,6 +178,231 @@ test('broker health requires its token and never launches the executable', async
   }
 });
 
+test(
+  'broker safely recovers stale owned state and preserves conflicting state',
+  { timeout: resolveConfiguredTestTimeoutMs(60000) },
+  async () => {
+    const dir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'codeinfo-broker-state-'),
+    );
+    const statePath = path.join(dir, '.codeinfo-host-browser.json');
+    const script = path.join(dir, 'browser/host-browser-server.mjs');
+    const workers = [];
+    await fs.mkdir(path.dirname(script));
+    await fs.copyFile(path.join(here, 'host-browser-server.mjs'), script);
+    const port = await freePort();
+    const launch = (listenPort = port) => {
+      const worker = start(script, {
+        CODEINFO_HOST_BROWSER_BIND: '127.0.0.1',
+        CODEINFO_HOST_BROWSER_PORT: String(listenPort),
+        CODEINFO_HOST_BROWSER_EXECUTABLE: process.execPath,
+      });
+      workers.push(worker);
+      return worker;
+    };
+    const readState = async () =>
+      JSON.parse(await fs.readFile(statePath, 'utf8'));
+    try {
+      const first = launch();
+      await first.ready;
+      const original = await readState();
+      assert.equal(original.version, 1);
+      assert.equal(original.pid, first.child.pid);
+      assert.equal(original.bind, '127.0.0.1');
+      assert.equal(original.port, port);
+      assert.match(original.token, /^[a-f0-9]{64}$/);
+      if (process.platform !== 'win32')
+        assert.equal((await fs.stat(statePath)).mode & 0o777, 0o600);
+      const otherPort = await freePort();
+      const crashed = once(first.child, 'exit');
+      first.child.kill('SIGKILL');
+      await crashed;
+
+      const changedEndpoint = launch(otherPort);
+      await assert.rejects(changedEndpoint.ready);
+      assert.deepEqual(await readState(), original);
+
+      const contenders = [launch(), launch()];
+      const results = await Promise.allSettled(
+        contenders.map((worker) => worker.ready),
+      );
+      assert.equal(
+        results.filter((result) => result.status === 'fulfilled').length,
+        1,
+      );
+      const winner =
+        contenders[
+          results.findIndex((result) => result.status === 'fulfilled')
+        ];
+      const current = await readState();
+      assert.equal(current.pid, winner.child.pid);
+      assert.notEqual(current.token, original.token);
+      assert.equal(
+        (
+          await get(`http://127.0.0.1:${port}/health`, {
+            authorization: `Bearer ${current.token}`,
+          })
+        ).status,
+        200,
+      );
+      const samePortConflict = launch();
+      await assert.rejects(samePortConflict.ready);
+      assert.deepEqual(await readState(), current);
+      const liveConflict = launch(otherPort);
+      await assert.rejects(liveConflict.ready);
+      assert.deepEqual(await readState(), current);
+
+      const replacement = JSON.stringify({ ...current, token: 'b'.repeat(64) });
+      const replacementPath = path.join(dir, 'replacement');
+      await fs.writeFile(replacementPath, replacement, { mode: 0o600 });
+      await fs.rename(replacementPath, statePath);
+      await stop(winner.child);
+      assert.equal(await fs.readFile(statePath, 'utf8'), replacement);
+
+      for (const contents of [
+        JSON.stringify({ ...original, pid: process.pid }),
+        JSON.stringify({ version: 1, port, token: original.token }),
+        '{invalid',
+      ]) {
+        await fs.writeFile(statePath, contents, { mode: 0o600 });
+        const rejected = launch();
+        await assert.rejects(rejected.ready);
+        assert.equal(await fs.readFile(statePath, 'utf8'), contents);
+      }
+      if (process.platform !== 'win32') {
+        await fs.unlink(statePath);
+        const target = path.join(dir, 'target');
+        await fs.writeFile(target, JSON.stringify(original), { mode: 0o600 });
+        await fs.symlink(target, statePath);
+        const symlinkConflict = launch();
+        await assert.rejects(symlinkConflict.ready);
+        assert.ok((await fs.lstat(statePath)).isSymbolicLink());
+        assert.deepEqual(
+          JSON.parse(await fs.readFile(target, 'utf8')),
+          original,
+        );
+      }
+      for (const worker of workers) {
+        assert.ok(!worker.output().includes(original.token));
+        assert.ok(!worker.output().includes(current.token));
+      }
+    } finally {
+      await Promise.all(workers.map((worker) => stop(worker.child)));
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'broker writes timestamped per-process logs and tolerates unavailable logging',
+  { timeout: resolveConfiguredTestTimeoutMs(60000) },
+  async () => {
+    const dir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'codeinfo-broker-log-'),
+    );
+    const script = path.join(dir, 'browser/host-browser-server.mjs');
+    const logDir = path.join(dir, 'logs/host-browser');
+    const workers = [];
+    await fs.mkdir(path.dirname(script));
+    await fs.copyFile(path.join(here, 'host-browser-server.mjs'), script);
+    const port = await freePort();
+    const launch = (executable = process.execPath) => {
+      const worker = start(script, {
+        CODEINFO_HOST_BROWSER_BIND: '127.0.0.1',
+        CODEINFO_HOST_BROWSER_PORT: String(port),
+        CODEINFO_HOST_BROWSER_EXECUTABLE: executable,
+      });
+      workers.push(worker);
+      return worker;
+    };
+    const logs = async () => (await fs.readdir(logDir)).sort();
+    try {
+      const tokens = [];
+      for (let i = 0; i < 2; i++) {
+        const worker = launch();
+        await worker.ready;
+        const state = JSON.parse(
+          await fs.readFile(
+            path.join(dir, '.codeinfo-host-browser.json'),
+            'utf8',
+          ),
+        );
+        tokens.push(state.token);
+        await stop(worker.child);
+        const files = await logs();
+        assert.equal(files.length, i + 1);
+        const filename = files.find((name) =>
+          name.endsWith(`-${worker.child.pid}.log`),
+        );
+        assert.match(
+          filename || '',
+          /^host-browser-\d{4}-\d{2}-\d{2}T[0-9A-Za-z._-]+-\d+\.log$/,
+        );
+        assert.ok(worker.output().includes(path.join(logDir, filename)));
+        const contents = await fs.readFile(path.join(logDir, filename), 'utf8');
+        const lines = contents.trim().split(/\r?\n/);
+        assert.ok(
+          lines.every((line) =>
+            /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\b/.test(line),
+          ),
+        );
+        assert.match(contents, /listen|start/i);
+        assert.match(contents, /shutdown|stopp|terminat/i);
+        for (const token of tokens) assert.ok(!contents.includes(token));
+      }
+      const failed = launch(path.join(dir, 'missing-chrome'));
+      await assert.rejects(failed.ready);
+      const failedFile = (await logs()).find((name) =>
+        name.endsWith(`-${failed.child.pid}.log`),
+      );
+      assert.ok(failedFile);
+      const failureLog = await fs.readFile(
+        path.join(logDir, failedFile),
+        'utf8',
+      );
+      assert.match(failureLog, /fail|error|not found/i);
+      assert.ok(
+        failureLog
+          .trim()
+          .split(/\r?\n/)
+          .every((line) =>
+            /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\b/.test(line),
+          ),
+      );
+      assert.ok(failed.output().includes(path.join(logDir, failedFile)));
+      for (const filename of await logs()) {
+        const contents = await fs.readFile(path.join(logDir, filename), 'utf8');
+        for (const token of tokens) assert.ok(!contents.includes(token));
+      }
+
+      await fs.rm(logDir, { recursive: true, force: true });
+      await fs.writeFile(logDir, 'not a directory');
+      const withoutLog = launch();
+      await withoutLog.ready;
+      const state = JSON.parse(
+        await fs.readFile(
+          path.join(dir, '.codeinfo-host-browser.json'),
+          'utf8',
+        ),
+      );
+      assert.equal(
+        (
+          await get(`http://127.0.0.1:${port}/health`, {
+            authorization: `Bearer ${state.token}`,
+          })
+        ).status,
+        200,
+      );
+      await stop(withoutLog.child);
+      assert.match(withoutLog.output(), /log/i);
+      assert.ok(!withoutLog.output().includes(state.token));
+    } finally {
+      await Promise.all(workers.map((worker) => stop(worker.child)));
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
 test('broker rejects a missing executable before publishing its state', async () => {
   const dir = await fs.mkdtemp(
     path.join(os.tmpdir(), 'codeinfo-broker-missing-'),
@@ -208,10 +440,40 @@ test('broker rejects a missing executable before publishing its state', async ()
 test('relay routes discovery and websocket traffic by role and closes cleanly', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'codeinfo-relay-test-'));
   const token = 'a'.repeat(64);
+  const id = '12345678-1234-4abc-8def-123456789abc';
+  const named = `/playwright/instances/${id}`;
   const seen = [];
+  let pendingResponse;
+  let pendingReady;
+  const pendingStarted = new Promise((resolve) => {
+    pendingReady = resolve;
+  });
+  let queuedSocket;
+  let queuedReady;
+  let queuedFinished = false;
+  const queuedStarted = new Promise((resolve) => {
+    queuedReady = resolve;
+  });
   const fake = http.createServer((req, res) => {
     seen.push([req.url, req.headers.authorization]);
     const role = req.url.split('/')[2];
+    const instance = /^\/local\/playwright\/instances\/[^/]+/.exec(
+      req.url,
+    )?.[0];
+    if (req.url.endsWith('?pending=1')) {
+      pendingResponse = res;
+      pendingReady();
+      return;
+    }
+    if (req.url.endsWith('?unsupported=1')) {
+      res.writeHead(404).end();
+      return;
+    }
+    if (req.url.endsWith('?capacity=1')) {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Host browser capacity full' }));
+      return;
+    }
     const operation = /\/json\/(activate|close)\//.exec(req.url)?.[1];
     if (operation) {
       res.writeHead(200, { 'content-type': 'application/json; charset=UTF-8' });
@@ -225,15 +487,41 @@ test('relay routes discovery and websocket traffic by role and closes cleanly', 
       res.end('invalid JSON');
       return;
     }
+    let discoveryPrefix = instance || `/local/${role}`;
+    if (req.url.endsWith('?missing=1')) discoveryPrefix = `/local/${role}`;
+    if (req.url.endsWith('?mismatch=1'))
+      discoveryPrefix =
+        '/local/playwright/instances/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
     res.end(
       JSON.stringify({
-        webSocketDebuggerUrl: `ws://fake/local/${role}/devtools/browser/test-id`,
+        webSocketDebuggerUrl: `ws://fake${discoveryPrefix}/devtools/browser/test-id`,
       }),
     );
   });
   const wsServer = new WebSocketServer({ noServer: true });
   fake.on('upgrade', (req, socket, head) => {
     seen.push([req.url, req.headers.authorization]);
+    if (req.url.endsWith('?queued=1')) {
+      queuedSocket = socket;
+      socket.once('end', () => socket.destroy());
+      socket.resume();
+      if (queuedFinished) socket.destroy();
+      queuedReady();
+      return;
+    }
+    if (req.url.endsWith('?aborted=1')) {
+      socket.write(
+        'HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\n\r\npartial',
+        () => socket.destroy(),
+      );
+      return;
+    }
+    if (req.url.endsWith('?capacity=1')) {
+      socket.end(
+        'HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nHost browser capacity full',
+      );
+      return;
+    }
     wsServer.handleUpgrade(req, socket, head, (ws) =>
       ws.on('message', (data) => ws.send(data)),
     );
@@ -257,6 +545,7 @@ test('relay routes discovery and websocket traffic by role and closes cleanly', 
   });
   try {
     await worker.ready;
+    worker.child.stdout.destroy();
     for (const [prefix, role] of [
       ['', 'devtools'],
       ['/playwright', 'playwright'],
@@ -285,6 +574,136 @@ test('relay routes discovery and websocket traffic by role and closes cleanly', 
       ['/local/playwright/json/version/', `Bearer ${token}`],
       ['/local/playwright/devtools/browser/test-id', `Bearer ${token}`],
     ]);
+    const namedResponse = await get(
+      `http://127.0.0.1:${relayPort}${named}/json/version`,
+    );
+    assert.equal(namedResponse.status, 200);
+    const namedUrl = JSON.parse(namedResponse.body).webSocketDebuggerUrl;
+    assert.equal(
+      namedUrl,
+      `ws://127.0.0.1:${relayPort}${named}/devtools/browser/test-id`,
+    );
+    const namedWs = new WebSocket(namedUrl);
+    await once(namedWs, 'open');
+    const namedReply = once(namedWs, 'message');
+    namedWs.send('named');
+    assert.equal(String((await namedReply)[0]), 'named');
+    const namedClosed = once(namedWs, 'close');
+    namedWs.close();
+    await namedClosed;
+    assert.deepEqual(seen.slice(-2), [
+      [`/local${named}/json/version`, `Bearer ${token}`],
+      [`/local${named}/devtools/browser/test-id`, `Bearer ${token}`],
+    ]);
+    for (const query of ['missing', 'mismatch']) {
+      assert.equal(
+        (
+          await get(
+            `http://127.0.0.1:${relayPort}${named}/json/version?${query}=1`,
+          )
+        ).status,
+        502,
+      );
+    }
+    const capacity = await get(
+      `http://127.0.0.1:${relayPort}${named}/json/version?capacity=1`,
+    );
+    assert.equal(capacity.status, 503);
+    assert.match(capacity.body, /capacity full/);
+    assert.equal(
+      (
+        await get(
+          `http://127.0.0.1:${relayPort}${named}/json/version?unsupported=1`,
+        )
+      ).status,
+      404,
+    );
+    assert.equal(
+      await rawStatus(
+        relayPort,
+        `GET ${named}/devtools/browser/test-id?capacity=1 HTTP/1.1\r\nHost: localhost:${relayPort}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n`,
+      ),
+      503,
+    );
+    const pending = http.get(
+      `http://127.0.0.1:${relayPort}${named}/json/version?pending=1`,
+    );
+    pending.on('error', () => {});
+    await pendingStarted;
+    const upstreamClosed = once(pendingResponse, 'close');
+    pending.destroy();
+    await upstreamClosed;
+    const queued = net.createConnection({
+      port: relayPort,
+      host: '127.0.0.1',
+      allowHalfOpen: true,
+    });
+    queued.on('error', () => {});
+    queued.resume();
+    let queuedTimer;
+    try {
+      await Promise.race([
+        (async () => {
+          await once(queued, 'connect');
+          queued.write(
+            `GET ${named}/devtools/browser/test-id?queued=1 HTTP/1.1\r\nHost: localhost:${relayPort}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n`,
+          );
+          await queuedStarted;
+          const queuedClosed = once(queuedSocket, 'close');
+          const clientClosed = once(queued, 'close');
+          queued.end();
+          await Promise.all([queuedClosed, clientClosed]);
+        })(),
+        new Promise((_, reject) => {
+          queuedTimer = setTimeout(
+            () =>
+              reject(
+                new Error('Timed out waiting for queued upgrade cancellation'),
+              ),
+            resolveConfiguredTestTimeoutMs(10000),
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(queuedTimer);
+      queuedFinished = true;
+      const closing = [queued, queuedSocket]
+        .filter((socket) => socket && !socket.closed)
+        .map(
+          (socket) => new Promise((resolve) => socket.once('close', resolve)),
+        );
+      queued.destroy();
+      queuedSocket?.destroy();
+      await Promise.all(closing);
+    }
+    assert.equal(
+      await rawStatus(
+        relayPort,
+        `GET ${named}/devtools/browser/test-id?aborted=1 HTTP/1.1\r\nHost: localhost:${relayPort}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n`,
+      ),
+      503,
+    );
+    assert.equal(
+      (await get(`http://127.0.0.1:${relayPort}${named}/json/version`)).status,
+      200,
+    );
+    for (const invalid of [
+      '/playwright/instances',
+      '/playwright/instances/',
+      `/playwright/instances/${id.toUpperCase()}/json/version`,
+      '/playwright/instances/12345678-1234-1abc-8def-123456789abc/json/version',
+      '/playwright/instances/12345678-1234-4abc-7def-123456789abc/json/version',
+      `${named}/json/unknown`,
+      `${named}/devtools/browser/bad_id`,
+      `/instances/${id}/json/version`,
+    ]) {
+      const before = seen.length;
+      assert.equal(
+        (await get(`http://127.0.0.1:${relayPort}${invalid}`)).status,
+        404,
+      );
+      assert.equal(seen.length, before);
+    }
     for (const hostname of [
       'localhost',
       'LOCALHOST',
@@ -292,7 +711,7 @@ test('relay routes discovery and websocket traffic by role and closes cleanly', 
       '[::1]',
       'HOST.DOCKER.INTERNAL',
     ]) {
-      for (const prefix of ['', '/playwright']) {
+      for (const prefix of ['', '/playwright', named]) {
         const host = `${hostname}:${relayPort}`;
         const before = seen.length;
         const response = await get(
@@ -326,7 +745,7 @@ test('relay routes discovery and websocket traffic by role and closes cleanly', 
       `Host: localhost:${relayPort}\r\nOrigin:\r\n`,
       `Host: localhost:${relayPort}\r\nOrigin: null\r\nOrigin: null\r\n`,
     ];
-    for (const prefix of ['', '/playwright']) {
+    for (const prefix of ['', '/playwright', named]) {
       for (const headers of invalidHeaders) {
         for (const upgrade of [false, true]) {
           const before = seen.length;

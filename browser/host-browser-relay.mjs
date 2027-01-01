@@ -30,9 +30,19 @@ if (
 function route(url) {
   let role = 'devtools';
   let target = url || '';
+  let instance = '';
   if (target.startsWith('/playwright/')) {
     role = 'playwright';
     target = target.slice('/playwright'.length);
+    if (target.startsWith('/instances/')) {
+      const match =
+        /^\/instances\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})(\/.*)$/.exec(
+          target,
+        );
+      if (!match) return null;
+      instance = `/instances/${match[1]}`;
+      target = match[2];
+    }
   }
   if (
     !/^\/(?:json(?:(?:\/(?:version|list|new))?\/?|\/(?:activate|close)\/[a-zA-Z0-9-]+)(?:[?].*)?|devtools\/(?:browser|page)\/[a-zA-Z0-9-]+(?:[?].*)?)$/.test(
@@ -43,8 +53,9 @@ function route(url) {
   return {
     role,
     target,
-    prefix: `/${scope}/${role}`,
-    localPrefix: role === 'playwright' ? '/playwright' : '',
+    prefix: `/${scope}/${role}${instance}`,
+    localPrefix: role === 'playwright' ? `/playwright${instance}` : '',
+    instance,
   };
 }
 function allowedRequest(req) {
@@ -80,7 +91,12 @@ function rewrite(value, info) {
     for (const [key, v] of Object.entries(value)) {
       if (key === 'webSocketDebuggerUrl' && typeof v === 'string') {
         const url = new URL(v);
-        if (!url.pathname.startsWith(`${info.prefix}/devtools/`))
+        if (
+          !/^\/devtools\/(?:browser|page)\/[a-zA-Z0-9-]+$/.test(
+            url.pathname.slice(info.prefix.length),
+          ) ||
+          !url.pathname.startsWith(`${info.prefix}/devtools/`)
+        )
           throw new Error('Invalid browser endpoint.');
         value[key] =
           `ws://127.0.0.1:${port}${info.localPrefix}${url.pathname.slice(info.prefix.length)}${url.search}`;
@@ -128,14 +144,26 @@ const server = http.createServer(async (req, res) => {
         response.on('error', () => res.destroy());
         response.on('aborted', () => res.destroy());
         response.on('end', () => {
+          if (res.destroyed) return;
           let body = Buffer.concat(chunks);
-          if (!/^\/json\/(?:activate|close)\//.test(info.target)) {
+          if (
+            response.statusCode >= 200 &&
+            response.statusCode < 300 &&
+            !/^\/json\/(?:activate|close)\//.test(info.target)
+          ) {
+            let parsed;
             try {
-              body = Buffer.from(
-                JSON.stringify(rewrite(JSON.parse(body), info)),
-              );
+              parsed = JSON.parse(body);
             } catch {
               if (response.headers['content-type']?.includes('json')) {
+                res.writeHead(502).end();
+                return;
+              }
+            }
+            if (parsed !== undefined) {
+              try {
+                body = Buffer.from(JSON.stringify(rewrite(parsed, info)));
+              } catch {
                 res.writeHead(502).end();
                 return;
               }
@@ -150,16 +178,29 @@ const server = http.createServer(async (req, res) => {
         });
       },
     );
-    // Allow the broker's launch, XR, and CDP readiness windows, but stay
-    // below the pinned MCP client's 30s connection timeout.
-    const deadline = setTimeout(() => upstream.destroy(), 27000);
+    // Unnamed requests stay below MCP's 30s timeout; named requests allow
+    // the broker queue and startup within connectOverCDP's 60s timeout.
+    let timedOut = false;
+    const deadline = setTimeout(
+      () => {
+        timedOut = true;
+        upstream.destroy();
+      },
+      info.instance ? 57000 : 27000,
+    );
     res.once('close', () => {
       clearTimeout(deadline);
       upstream.destroy();
     });
     upstream.on('error', () => {
-      if (!res.headersSent) res.writeHead(502);
-      res.end();
+      if (res.destroyed) return;
+      if (!res.headersSent)
+        res.writeHead(timedOut && info.instance ? 503 : 502);
+      res.end(
+        timedOut && info.instance
+          ? 'Host browser capacity request timed out.'
+          : undefined,
+      );
     });
     upstream.end();
   } catch {
@@ -173,27 +214,44 @@ server.on('upgrade', async (req, socket, head) => {
     return;
   }
   const info = route(req.url);
-  if (!info || !info.target.startsWith('/devtools/')) {
+  if (!info || req.method !== 'GET' || !info.target.startsWith('/devtools/')) {
     socket.end('HTTP/1.1 404 Not Found\r\n\r\n');
     return;
   }
+  let upstream;
+  let cancelled = false;
+  const cancel = () => {
+    cancelled = true;
+    upstream?.destroy();
+    socket.destroy();
+  };
+  socket.once('end', cancel);
   try {
     const state = await credentials();
-    if (socket.destroyed) return;
+    if (cancelled || socket.destroyed || socket.readableEnded) return;
     const headers = { ...req.headers };
     delete headers.authorization;
-    const upstream = http.request(options(info, state, 'GET', headers));
-    const deadline = setTimeout(() => upstream.destroy(), 27000);
+    upstream = http.request(options(info, state, 'GET', headers));
+    let responseStarted = false;
+    let timedOut = false;
+    const deadline = setTimeout(
+      () => {
+        timedOut = true;
+        upstream.destroy();
+      },
+      info.instance ? 57000 : 27000,
+    );
     socket.once('close', () => {
       clearTimeout(deadline);
       upstream.destroy();
     });
     upstream.on('upgrade', (response, peer, upstreamHead) => {
       clearTimeout(deadline);
-      if (socket.destroyed) {
+      if (cancelled || socket.destroyed || socket.readableEnded) {
         peer.destroy();
         return;
       }
+      socket.removeListener('end', cancel);
       socket.write(
         `HTTP/1.1 101 Switching Protocols\r\n${response.rawHeaders.reduce((s, v, i, a) => (i % 2 ? s : `${s}${v}: ${a[i + 1]}\r\n`), '')}\r\n`,
       );
@@ -205,8 +263,35 @@ server.on('upgrade', async (req, socket, head) => {
       peer.on('close', () => socket.destroy());
       socket.pipe(peer).pipe(socket);
     });
-    upstream.on('response', () => socket.destroy());
-    upstream.on('error', () => socket.destroy());
+    upstream.on('response', (response) => {
+      clearTimeout(deadline);
+      responseStarted = true;
+      response.on('error', () => socket.destroy());
+      response.on('aborted', () => socket.destroy());
+      if (cancelled || socket.destroyed) {
+        response.destroy();
+        return;
+      }
+      if (!info.instance) {
+        response.destroy();
+        socket.destroy();
+        return;
+      }
+      socket.write(
+        `HTTP/1.1 ${response.statusCode || 502} ${response.statusMessage || 'Bad Gateway'}\r\nConnection: close\r\n`,
+      );
+      if (response.headers['content-type'])
+        socket.write(`Content-Type: ${response.headers['content-type']}\r\n`);
+      socket.write('\r\n');
+      response.pipe(socket);
+    });
+    upstream.on('error', () => {
+      if (timedOut && info.instance && !responseStarted && !socket.destroyed)
+        socket.end(
+          'HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\nHost browser capacity request timed out.',
+        );
+      else socket.destroy();
+    });
     upstream.end();
   } catch {
     socket.destroy();

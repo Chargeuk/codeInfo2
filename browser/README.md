@@ -48,14 +48,17 @@ for the host that runs Chrome:
 ```
 
 The helper binds to `127.0.0.1:24876` by default and writes
-`.codeinfo-host-browser.json` in the repository root. The file contains the
-version-1 state and bearer token used to authenticate the local relay; do not
-share it or commit it. If startup reports that the state file already exists,
-first confirm that no host-browser helper is running. Only then remove the
-stale file and start the helper again. If restarting the helper while the
-stack is running, run `npm run compose:down` and then `npm run compose:up` so
-the containers mount the new state file; this preserves volumes. Stop the
-helper with Ctrl+C after the stack is down.
+`.codeinfo-host-browser.json` in the repository root. This file contains the
+version-1 state and bearer token for the local relay. Keep it private and do
+not commit it. On startup, the helper recovers a valid stale file only after
+acquiring its recorded endpoint and confirming its recorded process is dead.
+For live, changed-endpoint, legacy, invalid, or uncertain state, first confirm
+that no helper is running, then remove the file manually. To rotate
+credentials, bring down each affected stack, stop the old helper with Ctrl+C
+if it is running, start the helper once, then bring back only the stacks that
+were active. For the main stack, use `npm run compose:down` then
+`npm run compose:up`. For the local stack, use `npm run compose:local:down` then
+`npm run compose:local:up`.
 
 Host rendering is intended for normal stack startup through the Compose
 wrapper. With host rendering enabled, the main stack tries port `2923` first,
@@ -106,6 +109,40 @@ CPU rendering. The existing `cpu`, `nvidia_wsl`, and `nvidia_ubuntu` modes and
 E2E browser contracts remain available. Open applications through URLs
 reachable from the host. This mode is separate from Playwright Test runs
 against external repositories.
+
+### Worker browser routing and capacity
+
+Named Playwright workers send HTTP and WebSocket requests through the relay
+using `/playwright/instances/<lowercase-v4-UUID>/...` routes. Each UUID
+identifies a separate worker browser within its `main` or `local` stack scope.
+The helper allows 12 named instances shared across both scopes by default.
+Interactive server CDP and Playwright MCP roles do not count toward this limit.
+Set `CODEINFO_HOST_BROWSER_MAX_INSTANCES` in the helper environment to change
+it. Under capacity pressure, idle named instances can be recycled early. The
+idle grace period is 30 seconds. The queue holds up to 128 requests and queued
+requests time out after 30 seconds.
+
+After changing relay code, rebuild the browser and server images and restart
+each affected stack. Use `npm run compose:build` then `npm run compose:up` for
+the main stack. For the local stack, use `npm run compose:local:build` then
+`npm run compose:local:up`.
+
+The helper writes one log per process under `logs/host-browser/`, named
+`host-browser-<UTC timestamp>-<pid>.log`. Find the newest file there and match
+its timestamps with the console output. Search for the worker UUID to follow
+its queued, allocated, attached, disconnected, and closed events. Queue entries
+include `reason=capacity` or `reason=waiting for close`. A timeout waiting for
+the same UUID's prior cleanup does not by itself mean all instance slots are
+full. Check the UUID's `context close` and `profile removal` start and finish
+durations to see whether cleanup is delaying reuse. The log redacts the helper
+token. Keep log files private because other diagnostic details may still be
+sensitive.
+
+Changes to helper-only settings or code require restarting the host helper.
+Relay changes require rebuilding and restarting each affected stack as
+described above. Restart the helper only after bringing down stacks that must
+load changed helper credentials, then bring back only the stacks that were
+active.
 
 An isolated Mac proof used Chrome 158.0.8127.88, Docker Desktop's real Linux
 ARM64 DevTools CDP route, and the pinned Playwright MCP image 0.0.83. On Apple

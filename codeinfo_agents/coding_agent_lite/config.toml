@@ -8,6 +8,7 @@ web_search = "disabled"
 
 [features]
 view_image = false
+reasoning_effort_override = false
 
 [mcp_servers]
 [mcp_servers.code_info]

@@ -8,6 +8,7 @@ web_search = "live"
 
 [features]
 view_image = true
+reasoning_effort_override = false
 
 [mcp_servers]
 [mcp_servers.code_info]

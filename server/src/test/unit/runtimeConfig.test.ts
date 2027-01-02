@@ -1349,6 +1349,7 @@ describe('runtimeConfig merge and validation', () => {
       },
       features: {
         fast_mode: false,
+        reasoning_effort_override: true,
       },
     });
     assert.equal(result.config.model_reasoning_summary, 'concise');
@@ -1369,6 +1370,7 @@ describe('runtimeConfig merge and validation', () => {
     });
     assert.deepEqual(result.config.features, {
       fast_mode: false,
+      reasoning_effort_override: true,
     });
     assert.equal(result.warnings.length, 0);
   });
@@ -1534,6 +1536,15 @@ describe('runtimeConfig merge and validation', () => {
           },
         }),
       /invalid type/u,
+    );
+    assert.throws(
+      () =>
+        validateRuntimeConfig({
+          features: {
+            reasoning_effort_override: 'false',
+          },
+        }),
+      /invalid type.*features\.reasoning_effort_override.*expected boolean/u,
     );
   });
 });
@@ -3256,6 +3267,9 @@ describe('runtimeConfig merged happy paths and T04 logs', () => {
           'model = "agent-model"',
           'model_auto_compact_token_limit = 300000',
           '',
+          '[features]',
+          'reasoning_effort_override = false',
+          '',
         ].join('\n'),
         'utf8',
       );
@@ -3269,6 +3283,7 @@ describe('runtimeConfig merged happy paths and T04 logs', () => {
       assert.equal(resolved.config.model_auto_compact_token_limit, 300000);
       assert.deepEqual(resolved.config.features, {
         fast_mode: false,
+        reasoning_effort_override: false,
       });
       assert.deepEqual(resolved.config.model_providers, {
         'base-provider': {

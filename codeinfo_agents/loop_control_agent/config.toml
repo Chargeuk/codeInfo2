@@ -11,6 +11,7 @@ web_search = "disabled"
 
 [features]
 view_image = false
+reasoning_effort_override = false
 
 [projects."/app/server"]
 trust_level = "trusted"

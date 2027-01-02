@@ -1339,7 +1339,8 @@ export function validateRuntimeConfig(
           featureKey === 'view_image' ||
           featureKey === 'view_image_tool' ||
           featureKey === 'web_search_request' ||
-          featureKey === 'fast_mode'
+          featureKey === 'fast_mode' ||
+          featureKey === 'reasoning_effort_override'
         ) {
           if (typeof featureValue !== 'boolean') {
             throw new Error(
